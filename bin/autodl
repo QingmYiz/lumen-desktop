@@ -1,0 +1,513 @@
+#!/usr/bin/env bash
+# autodl —— 本机连接 AutoDL 实例的小工具
+# 用法见 `autodl help`
+set -euo pipefail
+shopt -s inherit_errexit  # 子命令出错立即停止
+
+CONF="$HOME/.ssh/autodl.conf"      # 由 `autodl set` 生成，被 ~/.ssh/config Include
+HOST_ALIAS="autodl"
+PUBKEY="$HOME/.ssh/id_ed25519.pub"
+
+die() { echo "autodl: $*" >&2; exit 1; }
+need_conf() { [[ -f "$CONF" ]] || die "还没设置实例。先在 AutoDL 控制台复制「登录指令」，然后运行：autodl set 'ssh -p 端口 root@主机'"; }
+
+ensure_include() {
+  local cfg="$HOME/.ssh/config"
+  touch "$cfg"; chmod 600 "$cfg"
+  if ! grep -qF "Include $CONF" "$cfg"; then
+    # Include 必须在文件开头才对所有 Host 生效
+    { echo "Include $CONF"; echo; cat "$cfg"; } > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
+  fi
+}
+
+cmd_set() {
+  # 接受控制台复制来的整条命令，如：ssh -p 12345 root@connect.example.seetacloud.com
+  local s="$*" port user host
+  port=$(grep -oE -- '-p[[:space:]]*[0-9]+' <<<"$s" | grep -oE '[0-9]+' | head -1 || true)
+  host=$(grep -oE '[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+' <<<"$s" | head -1 || true)
+  [[ -n "$port" && -n "$host" ]] || die "看不懂这条登录指令：$s"
+  user=${host%@*}; host=${host#*@}
+  cat > "$CONF" <<EOF
+# 由 autodl set 生成于 $(date '+%F %T')
+Host $HOST_ALIAS
+    HostName $host
+    Port $port
+    User $user
+    IdentityFile ~/.ssh/id_ed25519
+    ServerAliveInterval 30
+    ServerAliveCountMax 4
+    Compression yes
+    SetEnv LC_ALL=C.UTF-8
+    # 每次新建/换实例主机指纹都会变，这里不做严格校验
+    StrictHostKeyChecking accept-new
+    UserKnownHostsFile ~/.ssh/known_hosts_autodl
+EOF
+  chmod 600 "$CONF"
+  ensure_include
+  : > "$HOME/.ssh/known_hosts_autodl"
+  echo "已设置：$user@$host 端口 $port"
+  echo "现在可以：autodl ssh   （首次如果要密码，在控制台复制密码粘贴即可）"
+}
+
+cmd_ssh() {
+  need_conf
+  if [[ $# -gt 0 ]]; then exec ssh "$HOST_ALIAS" "$@"; fi
+  # 默认进入远端 tmux 会话 main，断线后再连回来训练还在
+  exec ssh -t "$HOST_ALIAS" 'command -v tmux >/dev/null && exec tmux new -A -s main || exec bash -l'
+}
+
+cmd_tunnel() {
+  need_conf
+  local ports=("$@"); [[ ${#ports[@]} -gt 0 ]] || ports=(6006 6008)
+  local args=()
+  for p in "${ports[@]}"; do args+=(-L "$p:127.0.0.1:$p"); done
+  echo "转发端口：${ports[*]} → 浏览器打开 http://127.0.0.1:${ports[0]}  （Ctrl+C 结束）"
+  exec ssh -N "${args[@]}" "$HOST_ALIAS"
+}
+
+# 两端都有 rsync 才用它（断点续传），否则退回 scp
+has_rsync() { command -v rsync >/dev/null && ssh "$HOST_ALIAS" 'command -v rsync >/dev/null' 2>/dev/null; }
+
+cmd_push() {  # autodl push 本地路径... [远端目录:以 : 开头]
+  need_conf; [[ $# -ge 1 ]] || die "用法：autodl push 本地路径... [:远端目录]"
+  local dst="/root/autodl-tmp/" src=()
+  for x in "$@"; do if [[ "$x" == :* ]]; then dst="${x#:}"; else [[ -e "$x" ]] || die "本地没有 $x"; src+=("$x"); fi; done
+  [[ ${#src[@]} -gt 0 ]] || die "没有要上传的文件"
+  if has_rsync; then rsync -ah --partial --info=progress2 -e ssh "${src[@]}" "$HOST_ALIAS:$dst"
+  else scp -r "${src[@]}" "$HOST_ALIAS:$dst"; fi
+  echo "已上传到远端 $dst"
+}
+
+cmd_pull() {  # autodl pull 远端路径 [本地目录]；相对路径相对于 /root/autodl-tmp/
+  need_conf; [[ $# -ge 1 ]] || die "用法：autodl pull 远端路径 [本地目录]"
+  local src="$1" dst="${2:-.}"
+  [[ "$src" == /* ]] || src="/root/autodl-tmp/$src"
+  mkdir -p "$dst"
+  if has_rsync; then rsync -ah --partial --info=progress2 -e ssh "$HOST_ALIAS:$src" "$dst/"
+  else scp -r "$HOST_ALIAS:$src" "$dst/"; fi
+  echo "已下载到 $dst"
+}
+
+cmd_ls() { need_conf; ssh "$HOST_ALIAS" ls -lh "$(printf '%q' "${1:-/root/autodl-tmp/}")"; }
+
+cmd_gpu() { need_conf; ssh "$HOST_ALIAS" nvidia-smi; }
+
+# ---------- 容器实例Pro API ----------
+TOKEN_FILE="$HOME/.config/autodl/token"
+ID_FILE="$HOME/.config/autodl/instance"
+API="https://api.autodl.com"
+# 仅测试用：只允许指向本机
+[[ "${AUTODL_API:-}" == http://127.0.0.1:* ]] && API="$AUTODL_API"
+
+api() {  # api GET|POST 接口名 JSON
+  [[ -s "$TOKEN_FILE" ]] || die "还没有 Token。运行 autodl token 保存开发者 Token"
+  command -v jq >/dev/null || die "需要 jq"
+  local out
+  # Token 经文件描述符传给 curl，不出现在进程参数里
+  out=$(curl -sS -m 30 -X "$1" "$API/api/v1/dev/instance/pro/$2" \
+        -H @<(printf 'Authorization: %s\n' "$(tr -d '[:space:]' < "$TOKEN_FILE")") \
+        -H 'Content-Type: application/json' -d "$3") || die "请求 $2 失败（网络问题）"
+  [[ "$(jq -r '.code // empty' <<<"$out" 2>/dev/null)" == "Success" ]] \
+    || die "接口 $2 报错：$(jq -r '.code + " " + .msg' <<<"$out" 2>/dev/null || echo "返回内容无法解析")"
+  jq -c '.data' <<<"$out"
+}
+
+pro_id() {
+  if [[ -s "$ID_FILE" ]]; then cat "$ID_FILE"; return; fi
+  local d n
+  d=$(api POST list '{"page_index":1,"page_size":50}')
+  n=$(jq '.list | length' <<<"$d")
+  [[ "$n" == 1 ]] || { jq -r '.list[] | "  \(.uuid)  \(.status)  \(.gpu_spec_uuid)  \(.name)"' <<<"$d" >&2
+    die "找到 $n 个 Pro 实例。$([[ $n == 0 ]] && echo '先在 https://www.autodl.com/create/pro 创建' || echo '用 autodl use <实例ID> 选一个')"; }
+  jq -r '.list[0].uuid' <<<"$d"
+}
+
+body() { jq -nc --arg id "$1" '{instance_uuid:$id}'; }
+pro_status() { api GET status "$(body "$1")" | jq -r .; }
+
+cmd_token() {
+  mkdir -p "$(dirname "$TOKEN_FILE")"; chmod 700 "$(dirname "$TOKEN_FILE")"
+  local t; read -r -s -p "粘贴开发者 Token（输入不显示）后回车：" t; echo
+  [[ -n "$t" ]] || die "没有输入"
+  (umask 077; printf '%s\n' "$t" > "$TOKEN_FILE"); chmod 600 "$TOKEN_FILE"
+  echo "已保存到 $TOKEN_FILE（仅自己可读）"
+}
+
+cmd_use() { [[ $# == 1 ]] || die "用法：autodl use <实例ID>"; mkdir -p "$(dirname "$ID_FILE")"; echo "$1" > "$ID_FILE"; echo "已切换默认实例：$1（boot/off/run/status 等都作用于它；autodl list 里带 * 的就是）"; }
+
+cmd_status() { local id; id=$(pro_id); echo "$id: $(pro_status "$id")"; }
+
+cmd_on() {
+  local id st i cmd
+  id=$(pro_id); st=$(pro_status "$id")
+  if [[ "$st" != running ]]; then
+    echo "开机中（有卡模式，开始计费）…"
+    api POST power_on "$(jq -nc --arg id "$id" '{instance_uuid:$id,payload:"gpu"}')" >/dev/null
+    for i in $(seq 60); do
+      sleep "${AUTODL_POLL:-3}"; st=$(pro_status "$id"); [[ "$st" == running ]] && break
+    done
+    [[ "$st" == running ]] || die "等待超时，当前状态 $st。可能仍在启动并计费，请用 autodl status / autodl off 处理"
+  fi
+  # 只取 ssh_command，返回里的密码不落盘、不打印
+  cmd=$(api GET snapshot "$(body "$id")" | jq -r '.ssh_command // empty')
+  [[ -n "$cmd" ]] || die "实例已开机（计费中），但没拿到 SSH 地址"
+  cmd_set "$cmd"
+}
+
+cmd_off() {
+  local yes=""; [[ "${1:-}" == "-y" ]] && yes=1
+  if [[ -z "$yes" ]]; then
+    local a; read -r -p "确认关机？正在跑的任务会中断 [y/N] " a; [[ "$a" == [yY] ]] || { echo "已取消"; return 0; }
+  fi
+  if [[ -s "$TOKEN_FILE" ]]; then
+    local id st i; id=$(pro_id)
+    api POST power_off "$(body "$id")" >/dev/null
+    for i in $(seq 40); do
+      sleep "${AUTODL_POLL:-3}"; st=$(pro_status "$id")
+      [[ "$st" == shutdown || "$st" == stopped ]] && break
+    done
+    echo "关机指令已发送，当前状态：$st（系统盘仍按天计费）"
+  else
+    need_conf
+    ssh "$HOST_ALIAS" /usr/bin/shutdown || true
+    echo "已发送关机命令。请到控制台确认状态为「已关机」。"
+  fi
+}
+
+# ---------- 普通容器实例：网页内部接口（非公开，AutoDL 改版后可能失效）----------
+WEB_TOKEN_FILE="$HOME/.config/autodl/web_token"
+WEB="https://www.autodl.com"
+[[ "${AUTODL_WEB:-}" == http://127.0.0.1:* ]] && WEB="$AUTODL_WEB"
+
+web() {  # web 路径 JSON
+  [[ -s "$WEB_TOKEN_FILE" ]] || die "还没有网页凭证。运行 autodl web-token 保存"
+  local out
+  out=$(curl -sS -m 30 -X POST "$WEB/api/v1/$1" \
+        -H @<(printf 'Authorization: %s\n' "$(tr -d '[:space:]' < "$WEB_TOKEN_FILE")") \
+        -H "AppVersion: v6.61.1" -H 'Content-Type: application/json' -d "$2") || die "请求失败（网络问题）"
+  local code; code=$(jq -r '.code // empty' <<<"$out" 2>/dev/null)
+  case "$code" in
+    Success) ;;
+    InsufficientResources)
+      [[ -n "${AUTODL_SOFT_BUSY:-}" ]] && return 75
+      die "这台宿主机的显卡暂时被别人占满了（未开机，不计费）。可稍后再试，或先用无卡模式：autodl boot -n";;
+    *Auth*|*Token*|*Login*|"")
+      die "接口报错：${code:-返回无法解析}（凭证可能过期，重新运行 autodl web-token）";;
+    *) die "接口报错：$code $(jq -r '.msg // empty' <<<"$out")";;
+  esac
+  jq -c '.data' <<<"$out"
+}
+
+web_list() {  # 只保留需要的字段，密码和 jupyter token 直接丢弃
+  web instance '{"page_index":1,"page_size":10,"status":[],"charge_type":[],"sub_name":"","unbind_sub_user":false}' \
+    | jq -c --arg sel "$(cat "$ID_FILE" 2>/dev/null)" '[.list[] | {uuid,status,ssh_command,start_mode,payg_price,started_at:(.started_at.Time // null),region_name,gpu:.snapshot_gpu_alias_name}]
+          | if ($sel != "" and any(.[]; .uuid == $sel)) then map(select(.uuid == $sel)) else . end'
+}
+web_list_all() { local ID_FILE=/dev/null; web_list; }
+
+cmd_list() { local cur; cur=$(cat "$ID_FILE" 2>/dev/null || true); web_list_all | jq -r --arg c "$cur" '.[] | "\(if .uuid == $c then "*" else " " end) \(.uuid)  \(.status)  \(.gpu // "")  \(.region_name // "")"'; }
+
+cmd_web_token() {
+  mkdir -p "$(dirname "$WEB_TOKEN_FILE")"; chmod 700 "$(dirname "$WEB_TOKEN_FILE")"
+  local t=""
+  if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && command -v kdialog >/dev/null; then
+    echo "请在弹出的窗口里粘贴（Ctrl+V），然后点确定"
+    t=$(kdialog --title "AutoDL 网页凭证" --password "粘贴 Authorization 的值：" 2>/dev/null) || die "已取消"
+  else
+    read -r -s -p "粘贴 Authorization 的值（输入不显示）后回车：" t; echo
+  fi
+  t=$(tr -d '[:space:]' <<<"$t")
+  # 应当是 eyJ 开头、两个点分隔的长字符串
+  [[ "$t" =~ ^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]] \
+    || die "内容不像登录凭证（收到 ${#t} 个字符），没有保存。请检查是否复制完整、粘贴是否生效"
+  (umask 077; printf '%s\n' "$t" > "$WEB_TOKEN_FILE"); chmod 600 "$WEB_TOKEN_FILE"
+  echo "已保存（${#t} 个字符）。它等同于你的登录状态，不要发给任何人。"
+}
+
+GPU_PREF_FILE="$HOME/.config/autodl/gpu_prefer"
+gpu_prefer() { if [[ -s "$GPU_PREF_FILE" ]]; then cat "$GPU_PREF_FILE"; else echo "vGPU-32GB vGPU-48GB"; fi; }
+
+# 有卡开机的候选顺序：已在运行的 → 按 gpu_prefer 的显卡型号 → 其余实例
+boot_candidates() {
+  jq -r --arg pref "$(gpu_prefer)" '
+    ($pref | ascii_downcase | split(" ") | map(select(. != ""))) as $p
+    | map(((.gpu // "") | ascii_downcase | gsub(" "; "")) as $g
+          | . + {rank: (if .status == "running" then -1
+                        else ([$p | to_entries[] | select(.value == $g) | .key] | first // 99) end)})
+    | sort_by(.rank, (.payg_price // 0)) | .[].uuid' <<<"$1"
+}
+
+boot_one() {  # boot_one 实例ID 模式("" 或 non_gpu)；返回 75 表示宿主机没卡
+  local id="$1" mode="$2" list st i rc=0
+  list=$(web_list_all)
+  get() { jq -r --arg id "$id" --arg k "$1" '.[] | select(.uuid==$id) | .[$k]' <<<"$list"; }
+  st=$(get status); [[ -n "$st" ]] || die "找不到实例 $id"
+  if [[ "$st" == running ]]; then
+    echo "实例已在运行（$(get gpu)），保持当前模式（切换有卡/无卡需先 autodl off）"
+  else
+    if [[ -n "$mode" ]]; then echo "无卡模式开机中（$(get gpu) 实例，￥0.1/时，无 GPU）…"; else echo "开机中：$(get gpu) · $(get region_name)（有卡模式，开始计费）…"; fi
+    AUTODL_SOFT_BUSY=1 web instance/power_on "$(jq -nc --arg id "$id" --arg m "$mode" '{instance_uuid:$id} + (if $m=="" then {} else {payload:$m} end)')" >/dev/null || rc=$?
+    [[ $rc == 0 ]] || return $rc
+    for i in $(seq 60); do
+      sleep "${AUTODL_POLL:-3}"; list=$(web_list_all); st=$(get status); [[ "$st" == running ]] && break
+    done
+    [[ "$st" == running ]] || die "等待超时，状态 $st。请到控制台确认，避免空跑计费"
+  fi
+  mkdir -p "$(dirname "$ID_FILE")"; echo "$id" > "$ID_FILE"     # 之后的 off/run/status 都跟着这台
+  cmd_set "$(get ssh_command)" >/dev/null
+  echo "已开机，SSH 已配置（autodl ssh 登录）"
+  [[ -n "${AUTODL_NOGUARD:-}" ]] && return 0   # 仅测试用
+  wait_ssh && guard_start || echo "提示：看门狗未能启动，请留意手动关机" >&2
+}
+
+cmd_boot() {  # autodl boot [-n 无卡] [实例ID]
+  local list id mode="" rc tried=""
+  case "${1:-}" in -n|--no-gpu|nogpu) mode=non_gpu; shift;; -*) die "未知参数 $1（无卡开机用 -n）";; esac
+  if [[ -n "${1:-}" ]]; then
+    boot_one "$1" "$mode" && return 0; rc=$?
+    [[ $rc == 75 ]] && die "这台宿主机的显卡暂时被占满了（未开机，不计费）。去掉实例 ID 让它自动换卡，或先用无卡模式：autodl boot -n"
+    return $rc
+  fi
+  list=$(web_list_all)
+  [[ "$(jq length <<<"$list")" -gt 0 ]] || die "账号下没有实例"
+  if [[ -n "$mode" ]]; then    # 无卡：用默认实例（不涉及抢卡）
+    id=$(web_list | jq -r '.[0].uuid'); boot_one "$id" "$mode"; return
+  fi
+  for id in $(boot_candidates "$list"); do
+    boot_one "$id" "" && return 0; rc=$?
+    [[ $rc == 75 ]] || return $rc
+    tried+="  $(jq -r --arg id "$id" '.[] | select(.uuid==$id) | "\(.gpu)（\(.uuid)）"' <<<"$list")"$'\n'
+    echo "→ 这台没有空闲显卡，换下一台…" >&2
+  done
+  die "所有实例的宿主机都没有空闲显卡（均未开机，不计费）：
+$tried可以稍后再试，或在 AutoDL 克隆一台其他型号的实例（顺序见 autodl gpu-prefer）"
+}
+
+cmd_gpu_prefer() {  # autodl gpu-prefer ["vGPU-32GB vGPU-48GB"]
+  if [[ $# -gt 0 ]]; then mkdir -p "$(dirname "$GPU_PREF_FILE")"; echo "$*" > "$GPU_PREF_FILE"; fi
+  echo "有卡开机顺序：$(gpu_prefer)（之后是其余实例，便宜的优先；型号里的空格可省略，如 RTX3080）"
+}
+
+# ---------- 空闲看门狗 ----------
+GUARD_SRC="$HOME/.local/share/lumen/remote/guard.sh"
+
+wait_ssh() {
+  local i
+  for i in $(seq 12); do
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST_ALIAS" true 2>/dev/null && return 0
+    sleep 5
+  done
+  return 1
+}
+
+guard_install() {  # 上传脚本 + 挂到 JupyterLab 的开机加载（网页开机也生效）
+  need_conf; [[ -f "$GUARD_SRC" ]] || die "缺少 $GUARD_SRC"
+  # 两个脚本打包成 tar 经 stdin 上传
+  tar -C "$(dirname "$GUARD_SRC")" -cf - guard.sh ctl.sh ai.sh | ssh -o BatchMode=yes "$HOST_ALIAS" 'mkdir -p /root/.lumen /root/.jupyter && tar -C /root/.lumen -xf - && chmod +x /root/.lumen/*.sh
+# 带 --config 启动时 Jupyter 只加载基础的 jupyter_config.py，钩子必须放这里
+old=/root/.jupyter/jupyter_server_config.py
+[ -f "$old" ] && sed -i "/# >>> lumen-guard/,/# <<< lumen-guard/d" "$old"
+f=/root/.jupyter/jupyter_config.py
+if ! grep -q "lumen-guard" "$f" 2>/dev/null; then cat >> "$f" <<"PY"
+
+# >>> lumen-guard：JupyterLab 每次开机都会加载本文件，借此拉起空闲看门狗
+try:
+    import subprocess as _s
+    _s.Popen(["/bin/bash", "/root/.lumen/guard.sh"], start_new_session=True,
+             stdout=_s.DEVNULL, stderr=_s.DEVNULL, stdin=_s.DEVNULL)
+except Exception:
+    pass
+# <<< lumen-guard
+PY
+fi'
+}
+
+guard_ctl() { ssh -o BatchMode=yes "$HOST_ALIAS" "bash /root/.lumen/ctl.sh $1"; }
+
+guard_start() {
+  local v want
+  want=$(cat "$GUARD_SRC" "$(dirname "$GUARD_SRC")/ctl.sh" "$(dirname "$GUARD_SRC")/ai.sh" | md5sum | cut -c1-32)
+  v=$(ssh -o BatchMode=yes "$HOST_ALIAS" 'cat /root/.lumen/guard.sh /root/.lumen/ctl.sh /root/.lumen/ai.sh 2>/dev/null | md5sum | cut -c1-32' || true)
+  if [[ "$v" != "$want" ]]; then guard_install; guard_ctl restart >/dev/null; fi
+  guard_ctl start >/dev/null && echo "看门狗已就位：$(guard_rule)"
+}
+
+guard_rule() { echo "有卡空闲 30 秒 / 无卡空闲 10 分钟自动关机（开机后有 2 分钟宽限）"; }
+
+parse_dur() {  # 20m / 1h / 90s / 30 → 秒
+  local d="$1"
+  case "$d" in *h) echo $(( ${d%h} * 3600 ));; *m) echo $(( ${d%m} * 60 ));; *s) echo "${d%s}";; *[!0-9]*|"") die "看不懂时长 $d（例：20m、1h）";; *) echo $(( d * 60 ));; esac
+}
+
+cmd_hold() {  # autodl hold [时长|off]
+  need_conf
+  local d="${1:-20m}"
+  if [[ "$d" == off || "$d" == 0 ]]; then
+    ssh -o BatchMode=yes "$HOST_ALIAS" 'rm -f /root/.lumen/hold'; echo "已恢复看门狗"; return
+  fi
+  local s; s=$(parse_dur "$d")
+  ssh -o BatchMode=yes "$HOST_ALIAS" "echo \$(( \$(date +%s) + $s )) > /root/.lumen/hold"
+  echo "看门狗暂停 $d，到时自动恢复（autodl hold off 立即恢复）"
+}
+
+cmd_guard() {  # autodl guard [log|install|conf 键=值...|reset]
+  need_conf
+  case "${1:-}" in
+    install) guard_install; guard_ctl restart;;
+    log) ssh -o BatchMode=yes "$HOST_ALIAS" 'tail -n 30 /root/.lumen/guard.log';;
+    reset) ssh -o BatchMode=yes "$HOST_ALIAS" 'rm -f /root/.lumen/guard.conf'; guard_ctl restart; echo "已恢复默认参数";;
+    conf) shift; [[ $# -gt 0 ]] || { ssh -o BatchMode=yes "$HOST_ALIAS" 'cat /root/.lumen/guard.conf 2>/dev/null || echo "（使用默认值）"'; return; }
+          local kv; for kv in "$@"; do [[ "$kv" =~ ^[A-Z_]+=[0-9.]+$ ]] || die "格式应为 键=数字，如 IDLE_SECS=30"; done
+          printf '%s\n' "$@" | ssh -o BatchMode=yes "$HOST_ALIAS" 'cat >> /root/.lumen/guard.conf'
+          guard_ctl restart;;
+    *) guard_ctl status;;
+  esac
+}
+
+# ---------- 按需算力：autodl run ----------
+classify() {  # 根据命令猜模式：下载类 → 无卡
+  if grep -qiE '(^|[ ;&|])(wget|curl|aria2c|git (clone|lfs)|huggingface-cli download|hf download|modelscope download|pip3? (install|download)|conda (install|create)|apt(-get)? install|rsync|unzip|tar )' <<<"$1"; then echo dl; else echo gpu; fi
+}
+
+cmd_run() {  # autodl run [--gpu|--cpu|--dl] '命令'
+  local mode="" want st cur
+  case "${1:-}" in --gpu|--cpu) mode=gpu; shift;; --dl|--nogpu|-n) mode=dl; shift;; -*) die "未知参数 $1";; esac
+  [[ $# -ge 1 ]] || die "用法：autodl run [--gpu|--cpu|--dl] '命令'"
+  local cmd="$*"; [[ -n "$mode" ]] || mode=$(classify "$cmd")
+  want=gpu; [[ "$mode" == dl ]] && want=non_gpu
+  ensure_mode "$want"
+  local job; job="/root/autodl-tmp/jobs/$(date +%Y%m%d-%H%M%S)"
+  # 命令和运行脚本经 stdin 传过去，避免多层引号
+  ssh -o BatchMode=yes "$HOST_ALIAS" "mkdir -p $job && cat > $job/cmd" <<<"$cmd"
+  ssh -o BatchMode=yes "$HOST_ALIAS" "cat > $job/run.sh" <<EOF
+source /etc/network_turbo >/dev/null 2>&1   # AutoDL 学术加速（GitHub / HuggingFace）
+export PATH=/root/miniconda3/bin:\$PATH HF_ENDPOINT=\${HF_ENDPOINT:-https://hf-mirror.com}
+cd /root/autodl-tmp
+bash $job/cmd > $job/log 2>&1
+echo "[exit \$?] \$(date '+%F %T')" >> $job/log
+$( [[ "$want" == non_gpu ]] && echo '/usr/bin/shutdown   # 无卡任务跑完立即关机' || echo '# 有卡任务结束后由看门狗在 30 秒空闲后关机' )
+EOF
+  ssh -o BatchMode=yes "$HOST_ALIAS" "tmux new -d -s job-${job##*/} bash $job/run.sh 2>/dev/null || setsid -f bash $job/run.sh >/dev/null 2>&1 </dev/null"
+  echo "任务目录：$job   （Ctrl+C 只停止查看日志，任务继续）"
+  ssh -o BatchMode=yes "$HOST_ALIAS" "tail -n +1 -F $job/log 2>/dev/null" || true
+}
+
+ensure_mode() {  # ensure_mode gpu|non_gpu：模式不对先关机，再按需开机
+  local want="$1" cur st
+  cur=$(web_list | jq -r '.[0] | "\(.status) \(.start_mode)"'); st=${cur% *}; cur=${cur#* }
+  if [[ "$st" == running && "$cur" != "$want" ]]; then
+    echo "当前是 $( [[ $cur == gpu ]] && echo 有卡 || echo 无卡 ) 模式，需要切换，先关机…"
+    ssh -o BatchMode=yes "$HOST_ALIAS" /usr/bin/shutdown >/dev/null 2>&1 || true
+    local i; for i in $(seq 40); do sleep 3; [[ "$(web_list | jq -r '.[0].status')" == shutdown ]] && break; done
+  fi
+  echo "模式：$( [[ $want == gpu ]] && echo '有卡（¥2.08/时）' || echo '无卡（¥0.1/时）' )"
+  if [[ "$want" == gpu ]]; then cmd_boot; else cmd_boot -n; fi
+}
+
+AI_PORT=18000
+AI_TUNNEL_PID="$HOME/.cache/lumen/ai-tunnel.pid"
+ai_tunnel() {  # 本机 127.0.0.1:18000 → 远端 vLLM 8000
+  mkdir -p "$(dirname "$AI_TUNNEL_PID")"
+  if [[ -f "$AI_TUNNEL_PID" ]] && kill -0 "$(cat "$AI_TUNNEL_PID")" 2>/dev/null \
+     && curl -sf -m 3 "http://127.0.0.1:$AI_PORT/v1/models" >/dev/null; then return 0; fi
+  [[ -f "$AI_TUNNEL_PID" ]] && kill "$(cat "$AI_TUNNEL_PID")" 2>/dev/null
+  setsid ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+    -L "$AI_PORT:127.0.0.1:8000" "$HOST_ALIAS" </dev/null >/dev/null 2>&1 &
+  echo $! > "$AI_TUNNEL_PID"
+  local i; for i in $(seq 20); do curl -sf -m 2 "http://127.0.0.1:$AI_PORT/v1/models" >/dev/null && return 0; sleep 0.5; done
+  return 1
+}
+
+cmd_ai() {  # autodl ai [up|down|status|ask '问题']
+  need_conf
+  case "${1:-status}" in
+    up)
+      local st; st=$(web_list | jq -r '.[0] | "\(.status) \(.start_mode)"')
+      [[ "$st" == "running gpu" ]] || ensure_mode gpu
+      wait_ssh; guard_start >/dev/null
+      echo "加载模型…"
+      ssh -o BatchMode=yes "$HOST_ALIAS" 'bash /root/.lumen/ai.sh start' || die "AI 服务启动失败"
+      ai_tunnel || die "隧道建立失败"
+      echo "AI 就绪：http://127.0.0.1:$AI_PORT/v1  （模型名 lumen；空闲 30 秒后随实例自动关机）";;
+    down)
+      [[ -f "$AI_TUNNEL_PID" ]] && kill "$(cat "$AI_TUNNEL_PID")" 2>/dev/null; rm -f "$AI_TUNNEL_PID"
+      ssh -o BatchMode=yes -o ConnectTimeout=5 "$HOST_ALIAS" 'bash /root/.lumen/ai.sh stop' 2>/dev/null || true;;
+    status)
+      if curl -sf -m 3 "http://127.0.0.1:$AI_PORT/v1/models" >/dev/null; then echo ready
+      else echo stopped; fi;;
+    ask)
+      shift; [[ $# -ge 1 ]] || die "用法：autodl ai ask '问题'"
+      curl -sf -m 3 "http://127.0.0.1:$AI_PORT/v1/models" >/dev/null || cmd_ai up >&2
+      jq -nc --arg q "$*" '{model:"lumen",stream:true,messages:[{role:"user",content:$q}],chat_template_kwargs:{enable_thinking:false}}' |
+        curl -sN "http://127.0.0.1:$AI_PORT/v1/chat/completions" -H 'Content-Type: application/json' -d @- |
+        sed -un 's/^data: //p' | grep --line-buffered -v '^\[DONE\]' | jq --unbuffered -rj '.choices[0].delta.content // empty'
+      echo;;
+    *) die "用法：autodl ai [up|down|status|ask '问题']";;
+  esac
+}
+
+cmd_key() {
+  [[ -f "$PUBKEY" ]] || die "找不到 $PUBKEY"
+  echo "把下面这一整行粘贴到 AutoDL 控制台 → 容器实例 → 设置密钥登录："
+  echo; cat "$PUBKEY"; echo
+  command -v wl-copy >/dev/null && wl-copy < "$PUBKEY" && echo "（已复制到剪贴板）" || true
+}
+
+cmd_info() { need_conf; cat "$CONF"; }
+
+case "${1:-help}" in
+  set)    shift; cmd_set "$@";;
+  ssh|s)  shift; cmd_ssh "$@";;
+  tunnel|t) shift; cmd_tunnel "$@";;
+  ls)     shift; cmd_ls "$@";;
+  push)   shift; cmd_push "$@";;
+  pull)   shift; cmd_pull "$@";;
+  gpu)    cmd_gpu;;
+  off)    shift; cmd_off "$@";;
+  on)     cmd_on;;
+  boot)   shift; cmd_boot "$@";;
+  web-token) cmd_web_token;;
+  hold)   shift; cmd_hold "$@";;
+  guard)  shift; cmd_guard "$@";;
+  run)    shift; cmd_run "$@";;
+  ai)     shift; cmd_ai "$@";;
+  json)   web_list;;
+  json-all) web_list_all;;
+  list)   cmd_list;;
+  status) cmd_status;;
+  token)  cmd_token;;
+  use)    shift; cmd_use "$@";;
+  gpu-prefer) shift; cmd_gpu_prefer "$@";;
+  key)    cmd_key;;
+  info)   cmd_info;;
+  *) cat <<'EOF'
+autodl —— 连接 AutoDL 实例
+
+  autodl key                 显示本机公钥（粘贴到 AutoDL 控制台，一次即可）
+  autodl set '<登录指令>'     设置/切换实例，如 autodl set 'ssh -p 12345 root@connect.example.seetacloud.com'
+  autodl ssh                 登录并进入远端 tmux 会话（断线不丢任务）
+  autodl ssh <命令>           在远端执行一条命令
+  autodl tunnel [端口...]     端口转发，默认 6006 6008（TensorBoard/自定义服务）
+  autodl push 本地... [:远端]  上传，默认到 /root/autodl-tmp/（远端目录前加冒号）
+  autodl pull 远端 [本地]     下载；相对路径指 /root/autodl-tmp/ 下
+  autodl ls [远端目录]        列出远端文件
+  autodl gpu                 查看远端 nvidia-smi
+  autodl off [-y]            关机（停止 GPU 计费）；有 Token 时走 Pro API
+以下用于普通容器实例（网页内部接口）：
+  autodl web-token           保存网页凭证
+  autodl list                查看实例状态（只读）
+  autodl boot [-n] [实例ID]   开机并配置 SSH、启动看门狗；-n 为无卡模式（￥0.1/时）
+                             有卡且不指定实例时自动换卡：vGPU-32GB 没卡 → vGPU-48GB → 其余实例
+  autodl gpu-prefer [型号…]   查看 / 设置有卡开机的显卡顺序
+  autodl run [--gpu|--dl] '命令'  按需开机跑任务；下载类自动用无卡，跑完关机
+  autodl hold [20m|1h|off]   暂停看门狗（调试时用）
+  autodl guard [log|conf|install]  看门狗状态 / 日志 / 参数
+以下用于容器实例Pro：
+  autodl token               保存开发者 Token（一次即可）
+  autodl on                  开机并自动配置 SSH
+  autodl status              查看状态
+  autodl use <实例ID>         有多个 Pro 实例时指定一个
+  autodl info                显示当前实例配置
+EOF
+  ;;
+esac

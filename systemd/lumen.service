@@ -1,0 +1,15 @@
+[Unit]
+Description=Lumen 桌面外壳
+# 跟着 Plasma 会话一起启动；plasmashell 先起来（通知、剪贴板靠它）
+PartOf=graphical-session.target
+After=plasma-plasmashell.service plasma-kwin_wayland.service
+
+[Service]
+ExecStart=%h/.local/share/lumen/venv/bin/python %h/.local/share/lumen/app/lumen.py
+# 崩溃了 2 秒后自动拉起；正常退出不重启
+Restart=on-failure
+RestartSec=2
+Slice=session.slice
+
+[Install]
+WantedBy=plasma-workspace.target
