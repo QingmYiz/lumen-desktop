@@ -98,7 +98,7 @@ Window {
             else if (ctrl && (e.modifiers & Qt.ShiftModifier) && e.key === Qt.Key_V) { act("clipboard") }
             else if (ctrl && e.key === Qt.Key_Tab) { act("recents") }
             else if (ctrl && e.key === Qt.Key_K) { closeAll(); intent.open() }
-            else if (ctrl && e.key === Qt.Key_Space) { closeAll(); AI.hasKey ? aiSheet.open("") : AI.enterKey() }
+            else if (ctrl && e.key === Qt.Key_Space) { closeAll(); aiSheet.open("") }
             else if ([Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_Tab].indexOf(e.key) >= 0 && stream.list.count) {
                 stream.list.forceActiveFocus(); if (stream.list.currentIndex < 0) stream.list.currentIndex = 0
             }
@@ -123,8 +123,9 @@ Window {
 
         Stream {
             id: stream
+            enabled: aiSheet.progress < 0.01     // 助手面板打开时，下面的按钮不接收点击（按钮的点击手势是被动抓取，会穿透）
             anchors { left: parent.left; right: parent.right; top: bar.bottom; bottom: ibar.top; bottomMargin: 26 }
-            onAskAI: (q) => AI.hasKey ? aiSheet.open(q) : AI.enterKey()
+            onAskAI: (q) => aiSheet.open(q)
             onOpenControl: control.open()
             onOpenShade: shade.open()
             onOpenIsland: bar.island.expanded = true
@@ -140,6 +141,7 @@ Window {
 
         Dock {
             id: ibar
+            enabled: aiSheet.progress < 0.01     // 助手面板打开时，下面的按钮不接收点击（按钮的点击手势是被动抓取，会穿透）
             objectName: "dock"
             anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 22 }
             z: 5
@@ -156,6 +158,7 @@ Window {
 
         StatusBar {
             id: bar
+            enabled: aiSheet.progress < 0.01     // 助手面板打开时，下面的按钮不接收点击（按钮的点击手势是被动抓取，会穿透）
             anchors { left: parent.left; right: parent.right; top: parent.top }
             z: 20
             onOpenControl: control.progress > 0.5 ? control.close() : (closeAll(), control.open())
@@ -178,9 +181,8 @@ Window {
         AppDrawer { id: drawer; objectName: "drawer"; anchors.fill: parent; z: 30; onLaunch: (id) => win.exec({ action: "launch", payload: id, title: Apps.all.find(a => a.id === id)?.name || "" }) }
         IntentSheet { id: intent; objectName: "intent"; anchors.fill: parent; z: 40; onRun: (r) => win.exec(r) }
         ControlCenter { id: control; objectName: "control"; anchors.fill: parent; z: 45; onAction: (a) => { if (["mute", "night", "dnd", "tablet"].indexOf(a) < 0) control.close(); win.act(a) } }
-        AISheet { id: aiSheet; objectName: "ai"; anchors.fill: parent; z: 42
-                  onCopy: (t) => { clip.text = t; clip.selectAll(); clip.copy(); toast.show("已复制") }
-                  onToast: (m) => toast.show(m) }
+        AgentSheet { id: aiSheet; objectName: "ai"; anchors.fill: parent; z: 42
+                     onToast: (m) => toast.show(m) }
         // 打开应用：图标底板从原位放大到全屏，再交给应用（视觉连续，像平板系统）
         Item {
             id: zoom
@@ -228,7 +230,7 @@ Window {
         ClipboardSheet { id: clipSheet; objectName: "clip"; anchors.fill: parent; z: 43 }
         RadialMenu { id: radial; objectName: "radial"; z: 50; onAction: (a) => win.act(a) }
         Toast { id: toast; z: 60 }
-        ContextMenu { id: ctxMenu; objectName: "ctxmenu"; z: 70; onTriggered: (it) => win.exec({ action: it.act, payload: it.payload || "", title: it.label }) }
+        ContextMenu { id: ctxMenu; objectName: "ctxmenu"; z: 70; onTriggered: (it) => typeof it.act === "function" ? it.act() : win.exec({ action: it.act, payload: it.payload || "", title: it.label }) }
         Tooltip { objectName: "tooltip"; z: 80 }
     }
 

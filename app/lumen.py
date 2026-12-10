@@ -108,12 +108,15 @@ def main():
     notes = Notifications()
     from backend.desktop import Desktop
     desk = Desktop()
+    from backend.agent_client import Agent
+    agent = Agent(kwin, apps, desk)
+    ai.keySaved.connect(agent.refreshKey)
 
     engine = QQmlApplicationEngine()
     engine.addImageProvider("icon", IconProvider())
     ctx = engine.rootContext()
     for name, obj in {"Apps": apps, "KWin": kwin, "Compute": compute, "Sys": system,
-                      "Intent": intent, "Shell": shell, "AI": ai, "Notes": notes, "Desk": desk}.items():
+                      "Intent": intent, "Shell": shell, "AI": ai, "Notes": notes, "Desk": desk, "Agent": agent}.items():
         ctx.setContextProperty(name, obj)
     ctx.setContextProperty("grainUrl", make_grain())
     ctx.setContextProperty("startView", sys.argv[1] if len(sys.argv) > 1 else "home")
@@ -136,7 +139,7 @@ def main():
         fps_timer = QTimer(app, interval=2000, timeout=report); fps_timer.start()
     test = os.environ.get("LUMEN_TEST")          # 测试用：加载后执行一个测试脚本
     if test:
-        g = {"app": app, "engine": engine, "win": engine.rootObjects()[0], "ctx": {"kwin": kwin, "notes": notes, "ai": ai, "desk": desk}}
+        g = {"app": app, "engine": engine, "win": engine.rootObjects()[0], "ctx": {"kwin": kwin, "notes": notes, "ai": ai, "desk": desk}, "Agent": agent}
         QTimer.singleShot(1500, lambda: exec(open(test).read(), g))
     snap = os.environ.get("LUMEN_SNAP")          # 测试用：N 秒后截图并退出
     if snap:

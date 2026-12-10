@@ -37,6 +37,7 @@ class AI(QObject):
     changed = Signal()
     token = Signal(str)
     done = Signal()
+    keySaved = Signal()
 
     def __init__(self):
         super().__init__()
@@ -112,6 +113,7 @@ class AI(QObject):
             with os.fdopen(fd, "w") as f:
                 f.write(key)
             self._set("idle", f"{p.get('name', '')} 密钥已保存")
+            self.keySaved.emit()
         proc.finished.connect(fin)
         proc.start("kdialog", ["--title", "Lumen AI", "--password",
                                f"粘贴 {p.get('name', '')} 的 API 密钥（在 {p.get('site', '服务商控制台')} 创建）"])

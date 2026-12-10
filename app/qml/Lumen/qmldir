@@ -27,3 +27,4 @@ NotifyShade 1.0 NotifyShade.qml
 WindowHandle 1.0 WindowHandle.qml
 SideBar 1.0 SideBar.qml
 LayoutGlyph 1.0 LayoutGlyph.qml
+AgentSheet 1.0 AgentSheet.qml

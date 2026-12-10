@@ -13,7 +13,7 @@ cp -a "$SRC/remote" "$SRC/restore-plasma.sh" "$L/"
 mkdir -p "$L/tools" && cp "$SRC/bin/qsb.sh" "$L/tools/"
 install -m 755 "$SRC/bin/lumen" "$SRC/bin/autodl" "$HOME/.local/bin/"
 cp "$SRC/lumen.desktop" "$HOME/.local/share/applications/"
-cp "$SRC/systemd/lumen.service" "$HOME/.config/systemd/user/"
+cp "$SRC/systemd/lumen.service" "$SRC/systemd/lumen-agent.service" "$HOME/.config/systemd/user/"
 
 echo "== 建 Python 环境（PySide6）"
 [ -x "$L/venv/bin/python" ] || python3 -m venv "$L/venv"
@@ -29,5 +29,6 @@ if [ "${1:-}" = "--replace-panel" ]; then
 fi
 
 systemctl --user daemon-reload
-systemctl --user enable --now lumen.service
+env | grep -iE '^(https?|all|no)_proxy=' > "$HOME/.config/lumen/agent.env" || true; chmod 600 "$HOME/.config/lumen/agent.env"
+systemctl --user enable --now lumen-agent.service lumen.service
 echo "完成：Lumen 已启动，并会随 Plasma 会话自启。退回原版桌面：bash ~/.local/share/lumen/restore-plasma.sh"
