@@ -30,5 +30,15 @@ fi
 
 systemctl --user daemon-reload
 env | grep -iE '^(https?|all|no)_proxy=' > "$HOME/.config/lumen/agent.env" || true; chmod 600 "$HOME/.config/lumen/agent.env"
-systemctl --user enable --now lumen-agent.service lumen.service
-echo "完成：Lumen 已启动，并会随 Plasma 会话自启。退回原版桌面：bash ~/.local/share/lumen/restore-plasma.sh"
+# lumen-agent 不依赖 KWin，可以在任意会话先跑；lumen.service 只在 Plasma 下启动，
+# 避免在 GNOME/其他桌面里误弹一个没有 KWin 桥接的窗口。
+systemctl --user enable lumen-agent.service 2>/dev/null || true
+systemctl --user enable lumen.service 2>/dev/null || true
+systemctl --user restart lumen-agent.service 2>/dev/null || true
+if [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]]; then
+  systemctl --user restart lumen.service 2>/dev/null || true
+  echo "完成：Lumen 已启动，并会随 Plasma 会话自启。退回原版桌面：bash ~/.local/share/lumen/restore-plasma.sh"
+else
+  echo "完成：当前不是 Plasma 会话，Lumen 已设为随 Plasma 自启，但没有在这里启动。"
+  echo "请注销并登录 Plasma (Wayland) 后再使用；退回原版桌面：bash ~/.local/share/lumen/restore-plasma.sh"
+fi

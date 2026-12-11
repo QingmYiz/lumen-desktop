@@ -5,7 +5,22 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal, Slot, Property
 
-BAT = Path("/sys/class/power_supply/battery")
+def _find_battery():
+    """找电池节点：标准名是 battery，手机/平板移植内核常见 qcom-battmgr-bat。"""
+    base = Path("/sys/class/power_supply")
+    preferred = base / "battery"
+    if (preferred / "capacity").exists():
+        return preferred
+    for p in sorted(base.glob("*")):
+        try:
+            if (p / "capacity").exists() and (p / "type").read_text().strip() == "Battery":
+                return p
+        except Exception:
+            continue
+    return preferred
+
+
+BAT = _find_battery()
 
 
 def _read(p, default=""):

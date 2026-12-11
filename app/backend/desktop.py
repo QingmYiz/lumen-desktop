@@ -18,6 +18,11 @@ from PySide6.QtDBus import QDBusConnection, QDBusInterface
 BACKLIGHT = next(iter(sorted(Path("/sys/class/backlight").glob("*"))), None)
 HOME = Path.home()
 
+# Plasma 的 PowerDevil：优先用它调亮度，避免直接写 sysfs 时的权限问题
+KDE_POWER = "org.kde.Solid.PowerManagement"
+KDE_BRIGHTNESS = "/org/kde/Solid/PowerManagement/Actions/BrightnessControl"
+KDE_BRIGHTNESS_IFACE = "org.kde.Solid.PowerManagement.Actions.BrightnessControl"
+
 # 疑似密钥 / 令牌：在剪贴板界面里只显示打码，不显示原文，也不会被送给 AI
 _SECRET = [
     re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),     # JWT
@@ -93,6 +98,17 @@ class Desktop(QObject):
     @Property(float, notify=changed)
     def brightness(self): return self._bright
 
+    def _set_brightness_kde(self, raw):
+        """Plasma 下走 PowerDevil；返回 False 表示服务不可用，由调用方回退 sysfs。"""
+        try:
+            r = subprocess.run(
+                ["busctl", "--user", "call", KDE_POWER, KDE_BRIGHTNESS,
+                 KDE_BRIGHTNESS_IFACE, "setBrightness", "i", str(raw)],
+                capture_output=True, text=True, timeout=2)
+            return r.returncode == 0
+        except Exception:
+            return False
+
     @Slot(float)
     def setBrightness(self, v):
         if not BACKLIGHT:
@@ -100,7 +116,12 @@ class Desktop(QObject):
         v = max(0.08, min(1.0, v))            # 不允许调到全黑
         try:
             mx = int((BACKLIGHT / "max_brightness").read_text())
-            (BACKLIGHT / "brightness").write_text(str(max(1, int(v ** 2.2 * mx))))
+            raw = max(1, int(v ** 2.2 * mx))
+            if self._set_brightness_kde(raw):
+                self._bright = v
+                self.changed.emit()
+                return
+            (BACKLIGHT / "brightness").write_text(str(raw))
             self._bright = v
             self.changed.emit()
         except Exception as e:

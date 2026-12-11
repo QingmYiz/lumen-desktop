@@ -50,6 +50,12 @@ Lumen 不是给 Plasma 换皮肤，而是重新设计了一套交互：主页就
 - Python 3.11 及以上（PySide6 由安装脚本自动安装）。
 - `qdbus6`、`kreadconfig6`、`wpctl`（PipeWire）；剪贴板功能还需要 Klipper。
 
+### Ubuntu 26.04 / 平板补充
+- Ubuntu 26.04 默认 Python 3.14，`requirements.txt` 已使用支持 3.14 的 PySide6 6.12。
+- 电池节点不是标准 `battery` 时会自动识别（例如小米平板 6 Pro 的 `qcom-battmgr-bat`）。
+- 亮度优先通过 Plasma PowerDevil 的 D-Bus 调节，避免 sysfs 只允许 root 写的问题。
+- 在 GNOME 等其他会话里运行 `install.sh` 不会启动 Lumen；登录 Plasma Wayland 后才会自启。
+
 ## 安装
 ```bash
 git clone <本仓库地址> lumen-desktop && cd lumen-desktop
