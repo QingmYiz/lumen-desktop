@@ -44,10 +44,10 @@ Item {
         opacity: root.frostK
         blending: !root.solid
         property var frost: Theme.frost
-        property size viewport: Qt.size(Window.width * Screen.devicePixelRatio, Window.height * Screen.devicePixelRatio)
+        property size viewport: Qt.size(Theme.stage.width * Screen.devicePixelRatio, Theme.stage.height * Screen.devicePixelRatio)
         property size itemSize: Qt.size(width, height)
         property real radius: root.radius
-        property real flipY: 1
+        property real flipY: Theme.flipY
         property color tint: root.tint
         property real sat: root.saturation
         property real edge: root.edge

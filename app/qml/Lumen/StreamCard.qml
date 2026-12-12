@@ -8,6 +8,8 @@ Item {
     objectName: "streamCard"
     property var win
     property bool current: false
+    property Item preview: null           // 窗口的实时画面（AppLayer 里的窗口项）；没有时显示大图标
+    readonly property bool hasPreview: preview !== null && win && !win.minimized
     signal activate()
     signal close()
     width: 270; height: 380
@@ -47,7 +49,29 @@ Item {
                 GradientStop { position: 1.0; color: "transparent" }
             }
         }
+        // 实时缩略图：按窗口比例放进卡片上部
+        Item {
+            id: shotBox
+            visible: root.hasPreview
+            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16; topMargin: 52 }
+            height: parent.height - 52 - 92
+            readonly property real pw: root.preview ? Math.max(1, root.preview.width) : 1
+            readonly property real ph: root.preview ? Math.max(1, root.preview.height) : 1
+            readonly property real k: Math.min(width / pw, height / ph)
+            Rectangle {
+                anchors.centerIn: parent
+                width: shotBox.pw * shotBox.k; height: shotBox.ph * shotBox.k
+                radius: 10; color: "#10121c"; clip: true
+                border.color: Qt.rgba(1, 1, 1, 0.10)
+                ShaderEffectSource {
+                    anchors.fill: parent
+                    sourceItem: root.hasPreview ? root.preview : null
+                    live: true; hideSource: false; smooth: true
+                }
+            }
+        }
         AppIcon {
+            visible: !root.hasPreview
             anchors.horizontalCenter: parent.horizontalCenter
             y: 76
             size: 96
@@ -57,9 +81,14 @@ Item {
         Column {
             anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: 24 }
             spacing: 6
-            Text { width: parent.width; text: root.win ? root.win.appName : ""; elide: Text.ElideRight
-                   color: Theme.text; font.family: Theme.font; font.pixelSize: 20; font.weight: Font.DemiBold }
-            Text { width: parent.width; text: root.win ? root.win.caption : ""; elide: Text.ElideRight; maximumLineCount: 2; wrapMode: Text.Wrap
+            Row {
+                width: parent.width; spacing: 10
+                AppIcon { visible: root.hasPreview; size: 26; name: root.win ? root.win.icon : ""; anchors.verticalCenter: parent.verticalCenter }
+                Text { width: parent.width - (root.hasPreview ? 36 : 0); text: root.win ? root.win.appName : ""; elide: Text.ElideRight
+                       anchors.verticalCenter: parent.verticalCenter
+                       color: Theme.text; font.family: Theme.font; font.pixelSize: 20; font.weight: Font.DemiBold }
+            }
+            Text { width: parent.width; text: root.win ? root.win.caption : ""; elide: Text.ElideRight; maximumLineCount: root.hasPreview ? 1 : 2; wrapMode: Text.Wrap
                    color: Theme.textDim; font.family: Theme.font; font.pixelSize: 13; lineHeight: 1.15 }
         }
         // 当前活动窗口标记

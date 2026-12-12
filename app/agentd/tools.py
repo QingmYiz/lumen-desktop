@@ -1,15 +1,19 @@
 """Agent 工具集。每个工具：名字、说明、参数 schema、风险等级、实现。
 实现签名：fn(args, ctx) -> (输出文本, 附加信息 dict)。ctx 提供 cwd、取消检查、进度回调、桌面调用、调度器。"""
+import codecs
 import difflib
 import fnmatch
 import html
 import html.parser
+import ipaddress
 import json
 import os
 import re
 import select
 import shlex
 import signal
+import socket
+import stat
 import subprocess
 import time
 import urllib.parse
@@ -49,7 +53,7 @@ def clip(text, limit=MAX_OUT):
 
 def _path(args, ctx, key="path", must_exist=True):
     p = policy.resolve(args.get(key) or "", ctx.cwd)
-    if policy.is_secret_path(p):
+    if policy.is_secret_path(p, ctx.cwd):
         raise ToolError(f"{p} 是密钥 / 凭据文件，不允许访问")
     if must_exist and not p.exists():
         raise ToolError(f"不存在：{p}")
@@ -62,6 +66,9 @@ def _diff(old, new, name):
 
 
 # ======================= 文件 =======================
+MAX_READ_BYTES = 16 * 1024 * 1024
+
+
 @tool("read_file", "读取文本文件，返回带行号的内容。大文件用 offset/limit 分段读。",
       {"path": {"type": "string", "description": "文件路径（绝对路径或相对当前目录，~ 表示家目录）"},
        "offset": {"type": "integer", "description": "从第几行开始（1 起），默认 1"},
@@ -70,9 +77,29 @@ def read_file(a, ctx):
     p = _path(a, ctx)
     if p.is_dir():
         raise ToolError(f"{p} 是目录，请用 list_dir")
+    st = p.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ToolError(f"{p} 不是普通文件，无法读取")
+    with p.open("rb") as f:
+        head = f.read(4096)
+    if b"\0" in head:
+        return f"{p} 是二进制文件（{st.st_size} 字节），无法按文本读取", {}
+    if st.st_size > MAX_READ_BYTES:
+        # 大文件按行流式读取指定范围，避免整文件读入内存 OOM
+        off = max(1, int(a.get("offset") or 1))
+        lim = max(1, min(2000, int(a.get("limit") or 400)))
+        selected, total, truncated = [], 0, False
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            for idx, line in enumerate(f, 1):
+                total = idx
+                if off <= idx < off + lim:
+                    selected.append(f"{idx:>5}\t{line.rstrip(chr(10))}")
+                elif idx >= off + lim:
+                    truncated = True
+                    break
+        more = f"\n…（大文件 {_human(st.st_size)}，仅显示第 {off}–{off + len(selected) - 1} 行）" if truncated else ""
+        return clip("\n".join(selected) + more), {"path": str(p), "lines": total}
     data = p.read_bytes()
-    if b"\0" in data[:4096]:
-        return f"{p} 是二进制文件（{len(data)} 字节），无法按文本读取", {}
     lines = data.decode(errors="replace").splitlines()
     off = max(1, int(a.get("offset") or 1))
     lim = max(1, min(2000, int(a.get("limit") or 400)))
@@ -181,7 +208,7 @@ def edit_file(a, ctx):
 
 
 # ======================= 命令 =======================
-@tool("bash", "在本机运行 bash 命令（Debian + KDE 平板）。返回输出和退出码。长任务请设 timeout；"
+@tool("bash", "在本机运行 bash 命令（Ubuntu + Lumen 桌面的平板）。返回输出和退出码。长任务请设 timeout；"
       "编译、渲染、训练等重活请用 cloud_run 放到云端 GPU。",
       {"command": {"type": "string"}, "cwd": {"type": "string", "description": "工作目录，默认当前目录"},
        "timeout": {"type": "integer", "description": "超时秒数，默认 120，最大 1800"}}, "exec", ["command"])
@@ -195,39 +222,64 @@ def bash(a, ctx):
     return _run(["bash", "-lc", cmd], cwd, tmo, ctx)
 
 
+def _kill_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
 def _run(argv, cwd, tmo, ctx, env=None):
     t0 = time.time()
-    proc = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            start_new_session=True, env=env, bufsize=1)
+    proc = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            start_new_session=True, env=env)
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    dec = codecs.getincrementaldecoder("utf-8")("replace")
     out, last = [], 0
     try:
         while True:
             if ctx.cancelled():
-                os.killpg(proc.pid, signal.SIGTERM)
+                _kill_group(proc.pid, signal.SIGTERM)
                 out.append("\n（已被你停止）")
                 break
             if time.time() - t0 > tmo:
-                os.killpg(proc.pid, signal.SIGTERM)
+                _kill_group(proc.pid, signal.SIGTERM)
                 out.append(f"\n（超时 {tmo} 秒，已终止）")
                 break
-            ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+            ready, _, _ = select.select([fd], [], [], 0.2)
             if not ready:
                 if proc.poll() is not None:
                     break
                 continue
-            line = proc.stdout.readline()
-            if line == "":
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if not chunk:
                 break
-            if line:
-                out.append(line)
+            piece = dec.decode(chunk)
+            if piece:
+                out.append(piece)
                 if time.time() - last > 0.5:
                     ctx.progress("".join(out)[-2000:])
                     last = time.time()
+        tail = dec.decode(b"", final=True)
+        if tail:
+            out.append(tail)
     finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            _kill_group(proc.pid, signal.SIGKILL)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
     code = proc.returncode
     text = "".join(out)
     return clip(f"{text}\n[退出码 {code}，用时 {time.time() - t0:.1f} 秒]"), {"exit": code}
@@ -264,10 +316,58 @@ class _Text(html.parser.HTMLParser):
             self.out.append(d)
 
 
+# Clash / mihomo 的 fake-ip 模式把所有域名解析到 198.18.0.0/15（RFC 2544 基准测试段，不会有真实内网服务）。
+# Python 把这段算作“私有地址”，不放行的话代理环境下所有网页都打不开。
+FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _ip_forbidden(ip):
+    if ip.version == 4 and ip in FAKE_IP_NET:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+
+
+def _check_url_safe(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ToolError("只支持合法的 http / https 网址")
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "ip6-localhost", "ip6-loopback") or host.endswith(".local"):
+        raise ToolError(f"不允许访问本机或内网地址：{host}")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError:
+        # 走代理环境下本地可能无法解析公网域名；仅校验字面 IP
+        try:
+            ip = ipaddress.ip_address(host)
+            if _ip_forbidden(ip):
+                raise ToolError(f"不允许访问内网或本机地址：{host}")
+        except ValueError:
+            pass
+        return
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if _ip_forbidden(ip):
+            raise ToolError(f"不允许访问内网或本机地址：{host}（{addr}）")
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_url_safe(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _get(url, timeout=25):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux aarch64) LumenAgent/1.0",
+    _check_url_safe(url)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux) LumenAgent/1.0",
                                                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
-    with _opener().open(req, timeout=timeout) as r:
+    opener = _opener()
+    opener.add_handler(_SafeRedirect())
+    with opener.open(req, timeout=timeout) as r:
         raw = r.read(6_000_000)
         ctype = r.headers.get("Content-Type", "")
         enc = r.headers.get_content_charset() or "utf-8"
@@ -411,18 +511,28 @@ def cloud_exec(a, ctx):
     return _autodl(["ssh", a["command"]], ctx, 1800)
 
 
+def _safe_remote_path(s):
+    if not s or "\n" in s or "\r" in s or "\0" in s or s.startswith("-"):
+        raise ToolError(f"非法的远端路径：{s!r}")
+    if any(ch in s for ch in (";", "&", "|", "`", "$", "(", ")", "<", ">")):
+        raise ToolError(f"远端路径包含不安全字符：{s!r}")
+    return s
+
+
 @tool("cloud_push", "把本机文件上传到云端（默认 /root/autodl-tmp/）。实例需已开机。",
       {"paths": {"type": "array", "items": {"type": "string"}}, "remote_dir": {"type": "string"}}, "exec", ["paths"])
 def cloud_push(a, ctx):
     ps = [str(_path({"path": p}, ctx)) for p in a["paths"]]
-    return _autodl(["push"] + ps + ([":" + a["remote_dir"]] if a.get("remote_dir") else []), ctx, 3600)
+    rdir = [":" + _safe_remote_path(a["remote_dir"])] if a.get("remote_dir") else []
+    return _autodl(["push"] + ps + rdir, ctx, 3600)
 
 
 @tool("cloud_pull", "从云端下载文件到本机（默认 ~/下载）。", {"remote": {"type": "string"}, "local_dir": {"type": "string"}},
       "exec", ["remote"])
 def cloud_pull(a, ctx):
-    local = str(policy.resolve(a.get("local_dir") or "~/下载"))
-    return _autodl(["pull", a["remote"], local], ctx, 3600)
+    remote = _safe_remote_path(a["remote"])
+    local = str(_path({"path": a.get("local_dir") or "~/下载"}, ctx, must_exist=False))
+    return _autodl(["pull", remote, local], ctx, 3600)
 
 
 # ======================= 定时任务 =======================

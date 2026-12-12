@@ -19,12 +19,19 @@ Item {
     readonly property var items: {
         const base = Apps.hasPins ? Apps.pinned : predicted
         const out = base.map(a => ({ id: a.id, name: a.name, icon: a.icon }))
-        for (const w of KWin.windows) {
+        for (const w of WM.windows) {
             if (!out.some(a => a.icon === w.icon)) out.push({ id: "", name: w.appName, icon: w.icon })
+        }
+        // 屏幕放不下：先去掉没在运行的预测项，运行中的应用永远留着
+        let extra = out.length - fit
+        for (let i = out.length - 1; i >= 0 && extra > 0; i--) {
+            if (!WM.windows.some(w => w.icon === out[i].icon)) { out.splice(i, 1); extra-- }
         }
         return out
     }
-    function windowsOf(icon) { return KWin.windows.filter(w => w.icon === icon) }
+    readonly property bool compact: (parent ? parent.width : 1440) < 1100      // 窄屏：搜索框收成图标
+    readonly property int fit: Math.max(3, Math.floor(((parent ? parent.width : 1440) - 64 * 2 - (compact ? 70 : 300) - 90) / 70))
+    function windowsOf(icon) { return WM.windows.filter(w => w.icon === icon) }
 
     Glass { anchors.fill: parent; radius: 30; tint: Theme.glassTint; elevation: 1.4 }
 
@@ -64,7 +71,7 @@ Item {
                 hoverFx: false
                 tip: modelData.name + (wins.length ? "（" + wins.length + " 个窗口）" : "")
                 onClicked: {
-                    if (wins.length) { KWin.activate(wins[0].id) }
+                    if (wins.length) { WM.activate(wins[0].id) }
                     else if (modelData.id) root.launch(modelData.id)
                 }
                 onLongPressed: openMenu()
@@ -108,21 +115,24 @@ Item {
         // 搜索 / 意图
         Pressable {
             id: search
-            width: 290; height: 56; radius: 28
+            width: root.compact ? 56 : 290; height: 56; radius: 28
+            clip: true
             anchors.verticalCenter: parent.verticalCenter
             tip: "应用、窗口、算式、云端指令…"
             onClicked: root.openSearch()
             Rectangle { anchors.fill: parent; radius: 28; color: Qt.rgba(1, 1, 1, 0.08); border.color: Theme.stroke }
             Rectangle {
                 id: sOrb
-                x: 18; anchors.verticalCenter: parent.verticalCenter
+                x: root.compact ? 18 : 18; anchors.verticalCenter: parent.verticalCenter
                 width: 20; height: 20; radius: 10
                 gradient: Gradient { orientation: Gradient.Horizontal
                     GradientStop { position: 0; color: Theme.p.c[0] } GradientStop { position: 1; color: Theme.p.c[2] } }
             }
             Text { anchors { left: sOrb.right; leftMargin: 12; verticalCenter: parent.verticalCenter }
+                   visible: !root.compact
                    text: "想做什么？"; color: Theme.textDim; font.family: Theme.font; font.pixelSize: 16 }
             Rectangle {
+                visible: !root.compact
                 anchors { right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
                 width: kbd.implicitWidth + 14; height: 26; radius: 8
                 color: Qt.rgba(1, 1, 1, 0.08); border.color: Theme.stroke

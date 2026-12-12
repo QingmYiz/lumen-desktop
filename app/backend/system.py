@@ -39,9 +39,23 @@ class System(QObject):
         self._charging = False
         self._volume = -1.0
         self._muted = False
+        self._boot_lumen = False
+        self._active = True
         self._timer = QTimer(self, interval=15000, timeout=self.refresh)
         self._timer.start()
         self.refresh()
+
+    @Slot(bool)
+    def setActive(self, on):
+        on = bool(on)
+        if on == self._active:
+            return
+        self._active = on
+        if on:
+            self.refresh()
+            self._timer.start()
+        else:
+            self._timer.stop()
 
     @Slot()
     def refresh(self):
@@ -71,6 +85,12 @@ class System(QObject):
                 self._muted = "MUTED" in out
         except Exception:
             pass
+        try:
+            r = self._accounts("get-property", "org.freedesktop.Accounts.User", "Session")
+            if r.returncode == 0:
+                self._boot_lumen = '"lumen"' in r.stdout
+        except Exception:
+            pass
         self.changed.emit()
 
     @Property(int, notify=changed)
@@ -98,13 +118,54 @@ class System(QObject):
         self._muted = not self._muted
         self.changed.emit()
 
-    @Slot()
-    def screenshot(self):
-        QProcess.startDetached("spectacle", ["-r"])
+    @Slot(result=str)
+    def screenshotPath(self):
+        import time
+        d = Path.home() / "Pictures"
+        d.mkdir(exist_ok=True)
+        return str(d / time.strftime("lumen-%Y%m%d-%H%M%S.png"))
 
-    @Slot()
-    def lock(self):
-        QProcess.startDetached("loginctl", ["lock-session"])
+    # ---------- 开机默认会话（GDM 自动登录用哪个桌面）----------
+    def _accounts(self, *args):
+        import os
+        return subprocess.run(["busctl", *args[:1], "org.freedesktop.Accounts", f"/org/freedesktop/Accounts/User{os.getuid()}",
+                               *args[1:]], capture_output=True, text=True, timeout=3)
+
+    @Property(bool, notify=changed)
+    def bootIntoLumen(self):
+        return self._boot_lumen
+
+    @staticmethod
+    def _fallback_session():
+        for name in ("ubuntu", "gnome", "plasma", "gnome-wayland"):
+            if (Path("/usr/share/wayland-sessions") / f"{name}.desktop").exists() or \
+               (Path("/usr/share/xsessions") / f"{name}.desktop").exists():
+                return name
+        for d in (Path("/usr/share/wayland-sessions"), Path("/usr/share/xsessions")):
+            for f in sorted(d.glob("*.desktop")) if d.is_dir() else ():
+                if f.stem != "lumen":
+                    return f.stem
+        return "ubuntu"
+
+    @Slot(bool)
+    def setBootIntoLumen(self, on):
+        """只由用户在控制中心手动打开；关掉就回到系统默认桌面（异步不阻塞 UI）。"""
+        import threading
+        want = bool(on)
+        self._boot_lumen = want
+        self.changed.emit()
+        target = "lumen" if want else self._fallback_session()
+        def _apply():
+            try:
+                r = self._accounts("call", "org.freedesktop.Accounts.User", "SetSession", "s", target)
+                if r.returncode != 0:
+                    r2 = self._accounts("get-property", "org.freedesktop.Accounts.User", "Session")
+                    if r2.returncode == 0:
+                        self._boot_lumen = '"lumen"' in r2.stdout
+                        self.changed.emit()
+            except Exception:
+                pass
+        threading.Thread(target=_apply, daemon=True).start()
 
     @Slot(str)
     def run(self, cmd):

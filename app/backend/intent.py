@@ -7,6 +7,7 @@ import ast
 import math
 import operator
 import re
+import shlex
 
 from PySide6.QtCore import QObject, Slot
 
@@ -124,10 +125,11 @@ class Intent(QObject):
         if m:
             target = m.group(1)
             if re.fullmatch(r"[\w.-]+/[\w.-]+", target):
-                cmd = f"huggingface-cli download {target} --local-dir /root/autodl-tmp/models/{target.split('/')[-1]}"
+                dst_name = shlex.quote(f"/root/autodl-tmp/models/{target.split('/')[-1]}")
+                cmd = f"huggingface-cli download {shlex.quote(target)} --local-dir {dst_name}"
                 sub = f"HuggingFace 模型 → /root/autodl-tmp/models（无卡模式 ¥0.1/时）"
             else:
-                cmd = f"cd /root/autodl-tmp/data && wget -c '{target}'"
+                cmd = f"cd /root/autodl-tmp/data && wget -c {shlex.quote(target)}"
                 sub = "下载到 /root/autodl-tmp/data（无卡模式 ¥0.1/时）"
             res.append(_r("cloud", f"云端下载：{target}", sub, "download", "run", cmd, 112, "#34d399"))
         if re.search(r"(开卡|开显卡|开\s*gpu|gpu\s*开|启动显卡|开机)", low):
@@ -149,8 +151,8 @@ class Intent(QObject):
         res = []
         m = re.search(r"(?:音量|volume)\s*(\d{1,3})", low)
         if m:
-            res.append(_r("system", f"音量调到 {m.group(1)}%", "", "audio-volume-high", "volume",
-                          str(int(m.group(1)) / 100), 100))
+            res.append(_r("system", f"音量调到 {min(100, int(m.group(1)))}%", "", "audio-volume-high", "volume",
+                          str(min(100, int(m.group(1))) / 100), 100))
         m = re.search(r"(?:亮度|brightness)\s*(\d{1,3})", low)
         if m:
             res.append(_r("system", f"亮度调到 {m.group(1)}%", "", "brightness-high", "bright",
@@ -158,12 +160,10 @@ class Intent(QObject):
         table = [
             (r"(夜间|护眼|夜灯|night)", "夜间模式 开 / 关", "屏幕偏暖，减少蓝光", "redshift-status-on", "night"),
             (r"(勿扰|免打扰|dnd)", "勿扰 开 / 关", "通知照收，但不弹出", "notifications-disabled", "dnd"),
-            (r"(剪贴板|clipboard|粘贴板|复制历史)", "剪贴板历史", "Ctrl Shift V", "edit-paste", "clipboard"),
             (r"(通知|notification)", "通知中心", "", "preferences-desktop-notification", "notes"),
-            (r"(新建桌面|新桌面|虚拟桌面|new desktop)", "新建虚拟桌面", "", "list-add", "newdesk"),
             (r"(全部应用|应用列表|所有应用)", "全部应用", "", "view-app-grid", "apps"),
             (r"(截图|截屏|screenshot)", "截图", "选取区域", "spectacle", "screenshot"),
-            (r"(锁屏|lock)", "锁屏", "", "system-lock-screen", "lock"),
+            (r"(锁屏|息屏|lock)", "息屏", "", "system-suspend", "blank"),
             (r"(静音|mute)", "静音 / 取消静音", "", "audio-volume-muted", "mute"),
             (r"(控制中心|快捷设置)", "控制中心", "", "preferences-system", "control"),
             (r"(终端|terminal|ssh 云|连云)", "连接云端终端", "autodl ssh（tmux 会话）", "utilities-terminal", "cloudssh"),

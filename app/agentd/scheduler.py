@@ -24,7 +24,8 @@ def _field(spec, lo, hi, names=None):
     vals = set()
     for part in spec.split(","):
         step = 1
-        if "/" in part:
+        has_step = "/" in part
+        if has_step:
             part, s = part.split("/", 1)
             step = int(s)
             if step < 1:
@@ -35,7 +36,7 @@ def _field(spec, lo, hi, names=None):
             a, b = (int(names.get(x, x)) if names else int(x) for x in part.split("-", 1))
         else:
             a = int(names.get(part, part)) if names else int(part)
-            b = a if "/" not in spec else hi
+            b = hi if has_step else a
         if a < lo or b > hi or a > b:
             raise ValueError
         vals.update(range(a, b + 1, step))
@@ -61,7 +62,7 @@ def parse(expr):
     if len(parts) != 5:
         raise ScheduleError("看不懂这个时间规则。可以写 cron 五段式（分 时 日 月 周）、every 30m 或 at 2026-12-11 08:00")
     try:
-        dow = _field(parts[4].replace("7", "0"), 0, 6, DOW)
+        dow = {d % 7 for d in _field(parts[4], 0, 7, DOW)}      # 0 和 7 都是周日
         return ("cron", (_field(parts[0], 0, 59), _field(parts[1], 0, 23), _field(parts[2], 1, 31),
                          _field(parts[3], 1, 12), dow, parts[2] != "*", parts[4] != "*"))
     except (ValueError, KeyError):
@@ -151,7 +152,11 @@ class Scheduler:
             if t.get("next") and t["next"] < now and t.get("enabled"):
                 t["missed"] = True          # 补跑一次
             elif not t.get("next"):
-                t["next"] = next_after(t["schedule"], now, t.get("created"))
+                try:
+                    t["next"] = next_after(t["schedule"], now, t.get("created"))
+                except ScheduleError:
+                    t["enabled"] = False
+                    t["next"] = None
 
     def _save(self):
         DATA.mkdir(parents=True, exist_ok=True)
@@ -182,6 +187,11 @@ class Scheduler:
             why = policy.check_command(t.get("prompt", ""))
             if why:
                 raise ScheduleError(f"命令被安全策略拦截：{why}")
+        else:
+            from . import tools as _tools
+            bad_cost = [n for n in (t.get("tools") or []) if _tools.TOOLS.get(n, {}).get("risk") == "cost"]
+            if bad_cost:
+                raise ScheduleError(f"定时任务不允许自动执行计费工具：{', '.join(bad_cost)}")
         with self.lock:
             old = self.tasks.get(t.get("id") or "", {})
             t = {**old, **t}
@@ -246,15 +256,19 @@ class Scheduler:
             self.run_now(t["id"])
 
     def run_now(self, tid):
-        t = self.tasks.get(tid)
-        if not t or tid in self.running:
-            return False
-        self.running[tid] = "…"
-        threading.Thread(target=self._run, args=(t,), daemon=True).start()
-        self.server.broadcast({"ev": "schedules", "items": self.list()})
+        with self.lock:
+            t = self.tasks.get(tid)
+            if not t or tid in self.running:
+                return False
+            self.running[tid] = "…"
+            snap = dict(t)
+            items = self.list()
+        threading.Thread(target=self._run, args=(snap,), daemon=True).start()
+        self.server.broadcast({"ev": "schedules", "items": items})
         return True
 
     def _run(self, t):
+        tid = t["id"]
         t0 = time.time()
         rec = {"start": t0, "ok": False, "summary": ""}
         try:
@@ -262,7 +276,8 @@ class Scheduler:
                 why = policy.check_command(t["prompt"])
                 if why:
                     raise ScheduleError(why)
-                self.running[t["id"]] = "shell"
+                with self.lock:
+                    self.running[tid] = "shell"
                 r = subprocess.run(["bash", "-lc", t["prompt"]], capture_output=True, text=True, timeout=3600,
                                    cwd=str(Path.home()))
                 out = policy.redact((r.stdout + r.stderr).strip())
@@ -274,7 +289,8 @@ class Scheduler:
                 s.effort = t.get("effort", "high")
                 if t.get("model"):
                     s.model = t["model"]
-                self.running[t["id"]] = s.id
+                with self.lock:
+                    self.running[tid] = s.id
                 rec["session"] = s.id
                 s.send(t["prompt"])
                 s.thread.join(timeout=3 * 3600)
@@ -285,18 +301,22 @@ class Scheduler:
                 rec.update(ok=s.state != "error", summary=last[-1500:], cost=round(s.cost, 4))
         except Exception as e:
             rec["summary"] = f"运行失败：{e}"
-        rec["secs"] = round(time.time() - t0, 1)
-        RUNS.mkdir(parents=True, exist_ok=True)
-        with (RUNS / f"{t['id']}.jsonl").open("a") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        with self.lock:
-            t["last"] = t0
-            t["last_ok"] = rec["ok"]
-            t["last_result"] = ("✓ " if rec["ok"] else "✗ ") + (rec["summary"].strip().splitlines() or [""])[-1][:80]
-            self._save()
-        self.running.pop(t["id"], None)
+        finally:
+            rec["secs"] = round(time.time() - t0, 1)
+            RUNS.mkdir(parents=True, exist_ok=True)
+            with (RUNS / f"{tid}.jsonl").open("a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            with self.lock:
+                cur = self.tasks.get(tid)
+                if cur is not None:
+                    cur["last"] = t0
+                    cur["last_ok"] = rec["ok"]
+                    cur["last_result"] = ("✓ " if rec["ok"] else "✗ ") + (rec["summary"].strip().splitlines() or [""])[-1][:80]
+                    self._save()
+                self.running.pop(tid, None)
+                items = self.list()
         if t.get("notify", True) and t["kind"] == "shell":
             self.server.notify(f"定时任务「{t['name']}」{'完成' if rec['ok'] else '失败'}", rec["summary"][-300:])
         elif t.get("notify", True) and not rec["ok"]:
             self.server.notify(f"定时任务「{t['name']}」失败", rec["summary"][-300:])
-        self.server.broadcast({"ev": "schedules", "items": self.list()})
+        self.server.broadcast({"ev": "schedules", "items": items})

@@ -8,8 +8,11 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal, Slot, Property
+from .apps import terminal_argv
 
 AUTODL = str(Path.home() / ".local/bin/autodl")
+WEB_TOKEN = Path.home() / ".config/autodl/web_token"
+JWT = r"^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$"
 NOGPU_PRICE = 0.10
 
 
@@ -32,6 +35,8 @@ class Compute(QObject):
         self._procs = set()
         self._instances = []
         self._prefer = ""
+        self._refreshing = False
+        self._auth_notified = False
 
         self._poll = QTimer(self, interval=4000, timeout=self.refresh)
         self._poll.start()
@@ -65,12 +70,69 @@ class Compute(QObject):
                 pass
         QTimer.singleShot(timeout_ms, kill_if_stuck)
 
+    # ---------- 登录 ----------
+    @Property(bool, notify=changed)
+    def hasLogin(self):
+        return WEB_TOKEN.exists() and WEB_TOKEN.stat().st_size > 20
+
+    @Property(bool, notify=changed)
+    def needLogin(self):
+        """没有凭证，或接口说凭证过期。"""
+        return not self.hasLogin or self._auth_failed
+
+    _auth_failed = False
+
+    @Slot(result="QVariantMap")
+    def loginSpec(self):
+        return {"kind": "autodl", "title": "登录 AutoDL",
+                "hint": "Lumen 用你登录网页后的凭证管理实例。它等同于登录状态，只保存在本机（权限 600）。",
+                "steps": ["点“打开 AutoDL”，在网页里登录", "按 F12 → 网络 → 刷新页面，点任意一个 api 请求",
+                          "在请求头里复制 Authorization 的值（eyJ 开头的长串）", "回到这里粘贴并保存"],
+                "url": "https://www.autodl.com/console/instance/list", "urlLabel": "打开 AutoDL",
+                "pattern": JWT, "patternError": "内容不像登录凭证（应是 eyJ 开头、被两个点隔开的长串），没有保存"}
+
+    @Slot(str)
+    def saveLogin(self, token):
+        import os, re
+        token = "".join(token.split())
+        if not re.fullmatch(JWT, token):
+            self.message.emit("内容不像登录凭证，没有保存")
+            return
+        WEB_TOKEN.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(WEB_TOKEN.parent, 0o700)
+        fd = os.open(WEB_TOKEN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(token + "\n")
+        self._auth_failed = False
+        self._auth_notified = False
+        self._status = "unknown"
+        self.message.emit("已保存，正在连接 AutoDL…")
+        self.changed.emit()
+        self.refresh()
+
     @Slot()
     def refresh(self):
+        if self._refreshing:
+            return
+        if not self.hasLogin:
+            self._status = "unknown"
+            self._poll.setInterval(60000)
+            self.changed.emit()
+            return
+        self._refreshing = True
+
         def done(code, out, err):
+            self._refreshing = False
             if code != 0:
                 self._status = "unknown"
-                self.message.emit("算力岛：" + (err.strip().splitlines() or ["无法获取状态"])[-1].replace("autodl: ", ""))
+                last = (err.strip().splitlines() or ["无法获取状态"])[-1].replace("autodl: ", "")
+                self._auth_failed = "凭证" in last or "web-token" in last
+                if self._auth_failed:
+                    if not self._auth_notified:
+                        self._auth_notified = True
+                        self.message.emit("算力岛：AutoDL 登录已过期，点算力岛重新登录")
+                else:
+                    self.message.emit("算力岛：" + last)
                 self._poll.setInterval(30000)
                 self.changed.emit()
                 return
@@ -78,6 +140,8 @@ class Compute(QObject):
                 inst = json.loads(out)[0]
             except Exception:
                 return
+            self._auth_failed = False
+            self._auth_notified = False
             self._status = inst.get("status", "unknown")
             self._mode = inst.get("start_mode") or "gpu"
             self._gpu = inst.get("gpu") or ""
@@ -132,7 +196,9 @@ class Compute(QObject):
     @Slot(str, str)
     def sync(self, direction, path):
         """push / pull 文件，终端里显示进度。"""
-        QProcess.startDetached("konsole", ["--hold", "-e", AUTODL, direction, path])
+        argv = terminal_argv([AUTODL, direction, path], hold=True)
+        if argv:
+            QProcess.startDetached(argv[0], argv[1:])
 
     def _poll_guard(self):
         if self._status != "running":
@@ -237,7 +303,11 @@ class Compute(QObject):
 
         def done(code, out, err):
             self._set_busy("")
-            self.message.emit("已关机，停止计费")
+            if code == 0:
+                self.message.emit("已关机，停止计费")
+            else:
+                last = (err.strip().splitlines() or ["未知错误"])[-1].replace("autodl: ", "")
+                self.message.emit("关机失败，实例可能仍在计费：" + last)
             QTimer.singleShot(3000, self.refresh)
         self._run(["off", "-y"], done, timeout_ms=60000)
 
@@ -251,5 +321,7 @@ class Compute(QObject):
     @Slot(str)
     def runJob(self, cmd):
         """把一条命令交给 autodl run（自动选模式），在终端里显示进度。"""
-        QProcess.startDetached("konsole", ["--hold", "-e", AUTODL, "run", cmd])
+        argv = terminal_argv([AUTODL, "run", cmd], hold=True)
+        if argv:
+            QProcess.startDetached(argv[0], argv[1:])
         self.message.emit("已交给云端执行：" + cmd)

@@ -1,3 +1,0 @@
-#!/bin/sh
-# Lumen 桌面外壳。参数：home | intent | apps | control
-exec "$HOME/.local/share/lumen/venv/bin/python" "$HOME/.local/share/lumen/app/lumen.py" "$@"

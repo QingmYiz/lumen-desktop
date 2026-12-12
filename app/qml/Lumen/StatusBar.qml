@@ -6,10 +6,18 @@ Item {
     height: 44
     signal openControl()
     signal openShade()
+    signal openNetwork()
+    signal appMenu(real x, real y)                        // 当前应用的窗口菜单（像 macOS 顶栏的应用名）
     signal pull(string which, real p, bool released)     // 顶部下拉（手指跟随）
     property alias island: island
     property date now: new Date()
-    Timer { interval: 1000; running: true; repeat: true; onTriggered: root.now = new Date() }
+    // 在每分钟开头刷新（不必每秒跑；也不会像固定 15 秒那样换分钟时慢半拍）
+    Timer {
+        id: clock
+        running: true; repeat: false
+        interval: 60050 - (root.now.getSeconds() * 1000 + root.now.getMilliseconds())
+        onTriggered: { root.now = new Date(); clock.restart() }
+    }
 
     // 顶部下拉区：左半边 → 通知栏，右半边 → 控制中心（中间留给算力岛）
     Repeater {
@@ -28,6 +36,26 @@ Item {
         }
     }
 
+    // 当前应用：图标 + 名字 + ▾，点开是窗口菜单（全屏 / 窗口 / 半屏 / 最小化 / 关闭）
+    readonly property var front: WM.windows.find(w => w.active && !w.minimized) || null
+    Pressable {
+        id: appChip
+        objectName: "appChip"
+        visible: root.front !== null
+        anchors { left: parent.left; leftMargin: 98; verticalCenter: parent.verticalCenter }
+        width: Math.min(260, chipRow.width + 24); height: 34; radius: 17
+        tip: "窗口菜单"
+        onClicked: root.appMenu(appChip.x, root.height)
+        Row {
+            id: chipRow
+            anchors.centerIn: parent; spacing: 7
+            AppIcon { size: 18; name: root.front ? root.front.icon : ""; anchors.verticalCenter: parent.verticalCenter }
+            Text { text: root.front ? root.front.appName : ""; color: Theme.text; font.family: Theme.font; font.pixelSize: 14
+                   font.weight: Font.DemiBold; elide: Text.ElideRight; width: Math.min(implicitWidth, 190)
+                   anchors.verticalCenter: parent.verticalCenter }
+            Text { text: "▾"; color: Theme.textDim; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
+        }
+    }
     Pressable {
         anchors { left: parent.left; leftMargin: 14; verticalCenter: parent.verticalCenter }
         width: 76; height: 36; radius: 18
@@ -59,11 +87,7 @@ Item {
             id: rightRow
             anchors.centerIn: parent
             spacing: 14
-            Text {
-                text: Sys.muted ? "静音" : Sys.volume >= 0 ? "音量 " + Math.round(Sys.volume * 100) : ""
-                color: Theme.textDim; font.family: Theme.font; font.pixelSize: 13
-                anchors.verticalCenter: parent.verticalCenter
-            }
+            StatusGlyphs { id: glyphs; anchors.verticalCenter: parent.verticalCenter }
             // 电池：圆角胶囊 + 填充
             Row {
                 spacing: 6
@@ -87,6 +111,12 @@ Item {
                     font.features: { "tnum": 1 }
                 }
             }
+        }
+        Pressable {                      // 图标区：点开网络 / 蓝牙面板（别处仍是控制中心）
+            anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+            width: glyphs.width + 22
+            tip: "网络与蓝牙"
+            onClicked: root.openNetwork()
         }
     }
 }

@@ -1,27 +1,24 @@
 import QtQuick
-import QtQuick.Window
 
-// 窗口手柄：独立小窗口，KWin 桥接脚本把它放在“当前应用窗口”顶部居中
+// 窗口手柄：浮在“当前应用窗口”顶部居中
 // 收起：小横条 + 一个随时能点的 ✕（一下就关掉当前应用）
 //   横条往下拉 = 小窗；往上推 = 回主页；点横条 = 展开
 // 展开：上排 全屏 / 小窗 / 最小化 / 关闭 / 主页；下排 多分屏布局（二分 / 主次三分 / 三列 / 四宫格 / 六宫格）
-Window {
+Item {
     id: win
-    title: "LumenHandle"
-    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
-    color: "transparent"
-    transientParent: null
-    property bool mainActive: false
-    visible: KWin.tablet && !demo && !mainActive
+    readonly property var rect: WM.targetRect
+    visible: WM.tablet && !demo && rect.length === 4 && !WM.targetFloating
+    x: rect.length === 4 ? rect[0] + (rect[2] - width) / 2 : 0
+    y: rect.length === 4 ? rect[1] + 2 : 0
     property bool expanded: false
     width: expanded ? 404 : 172
     height: expanded ? 150 : 32
 
     function run(op) {
         expanded = false
-        if (op === "home") KWin.home()
-        else if (op.indexOf("L") === 0) KWin.layout(op.slice(1))
-        else KWin.targetOp(op)
+        if (op === "home") WM.home()
+        else if (op.indexOf("L") === 0) WM.layout(op.slice(1))
+        else WM.targetOp(op)
     }
     Timer { id: collapse; interval: 5000; onTriggered: if (!hov.hovered) win.expanded = false }
     onExpandedChanged: if (expanded) collapse.restart()

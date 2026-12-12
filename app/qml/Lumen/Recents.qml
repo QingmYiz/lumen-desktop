@@ -9,6 +9,9 @@ Item {
     readonly property bool isOpen: progress > 0.5
     property string splitFirst: ""          // 正在分屏：已选的左侧窗口
     property bool confirmClear: false
+    property var itemOf: function (wid) { return null }     // wid → 窗口项（AppLayer 提供），卡片上显示实时画面
+    // 横屏时卡片做宽一些，窗口缩略图才看得清；竖屏保持瘦高
+    readonly property real cardW: width > height ? Math.min(600, Math.max(340, width * 0.38)) : 340
     signal done()
     signal toast(string msg)
     // 关着时不销毁渲染节点（透明 + 不接收输入），打开时不再卡第一帧
@@ -20,7 +23,7 @@ Item {
     function open() {
         splitFirst = ""; confirmClear = false
         progress = 1
-        list.currentIndex = Math.max(0, KWin.windows.findIndex(w => w.active))
+        list.currentIndex = Math.max(0, WM.windows.findIndex(w => w.active))
         list.positionViewAtIndex(list.currentIndex, ListView.Center)
         root.forceActiveFocus()
     }
@@ -28,19 +31,19 @@ Item {
     function pick(w) {
         if (splitFirst !== "") {
             if (w.id === splitFirst) { splitFirst = ""; return }
-            KWin.split(splitFirst, w.id)
+            WM.split(splitFirst, w.id)
             toast("左右分屏")
             close(); done()
         } else {
-            KWin.activate(w.id); close(); done()
+            WM.activate(w.id); close(); done()
         }
     }
 
     Keys.onEscapePressed: splitFirst !== "" ? splitFirst = "" : close()
     Keys.onLeftPressed: list.decrementCurrentIndex()
     Keys.onRightPressed: list.incrementCurrentIndex()
-    Keys.onReturnPressed: if (KWin.windows[list.currentIndex]) pick(KWin.windows[list.currentIndex])
-    Keys.onDeletePressed: if (KWin.windows[list.currentIndex]) KWin.close(KWin.windows[list.currentIndex].id)
+    Keys.onReturnPressed: if (WM.windows[list.currentIndex]) pick(WM.windows[list.currentIndex])
+    Keys.onDeletePressed: if (WM.windows[list.currentIndex]) WM.close(WM.windows[list.currentIndex].id)
 
     // 背景：比首页更暗，聚焦在任务上
     Glass {
@@ -71,7 +74,7 @@ Item {
             }
             Text {
                 text: root.splitFirst !== "" ? "点另一个窗口完成左右分屏 · Esc 取消"
-                                             : KWin.windows.length + " 个窗口 · 上滑卡片关闭 · ← → 选择，Enter 切换"
+                                             : WM.windows.length + " 个窗口 · 上滑卡片关闭 · ← → 选择，Enter 切换"
                 color: Theme.textDim; font.family: Theme.font; font.pixelSize: 14
             }
         }
@@ -85,7 +88,7 @@ Item {
             orientation: ListView.Horizontal
             spacing: 28
             leftMargin: Math.max(56, (width - contentWidth) / 2); rightMargin: 56
-            model: KWin.windows
+            model: WM.windows
             highlightMoveDuration: 240
             cacheBuffer: 2000
             boundsBehavior: Flickable.DragOverBounds
@@ -97,16 +100,17 @@ Item {
                 id: slot
                 required property var modelData
                 required property int index
-                width: 340; height: list.height
+                width: root.cardW; height: list.height
                 readonly property bool chosen: root.splitFirst === modelData.id
 
                 StreamCard {
                     id: card
-                    width: 340; height: 470
+                    width: root.cardW; height: 470
                     win: slot.modelData
+                    preview: root.enabled ? root.itemOf(slot.modelData.id) : null
                     current: list.currentIndex === slot.index && root.activeFocus
                     onActivate: root.pick(slot.modelData)
-                    onClose: KWin.close(slot.modelData.id)
+                    onClose: WM.close(slot.modelData.id)
                     opacity: root.splitFirst !== "" && !slot.chosen ? 0.92 : 1
                 }
                 // 分屏中：被选作左侧的窗口加高亮框
@@ -132,10 +136,10 @@ Item {
                             onClicked: {
                                 const id = slot.modelData.id
                                 if (modelData[2] === "split") {
-                                    if (KWin.windows.length < 2) { KWin.tile(id, "left"); root.close(); root.done(); return }
+                                    if (WM.windows.length < 2) { WM.tile(id, "left"); root.close(); root.done(); return }
                                     root.splitFirst = id
                                 } else {
-                                    if (modelData[2] === "float") KWin.floating(id); else KWin.maximize(id)
+                                    if (modelData[2] === "float") WM.floating(id); else WM.maximize(id)
                                     root.close(); root.done()
                                 }
                             }
@@ -155,54 +159,25 @@ Item {
 
         Text {
             anchors.centerIn: parent
-            visible: KWin.windows.length === 0
+            visible: WM.windows.length === 0
             text: "没有打开的窗口"
             color: Theme.textDim; font.family: Theme.font; font.pixelSize: 20
-        }
-
-        // ---------- 虚拟桌面（底部居中）----------
-        Row {
-            objectName: "desks"
-            anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 40 }
-            spacing: 10
-            visible: root.splitFirst === ""
-            Repeater {
-                model: Desk.desktops
-                delegate: Pressable {
-                    required property var modelData
-                    width: dl.implicitWidth + 40; height: 48; radius: 24
-                    tip: modelData.current ? "当前桌面" : "切换到 " + modelData.name
-                    onClicked: { Desk.switchDesktop(modelData.id); root.close() }
-                    onRightClicked: (x, y) => Theme.menu(x, y, [{ label: "删除这个桌面", icon: "edit-delete", act: "rmdesk", payload: modelData.id, danger: true }])
-                    onLongPressed: { const p = mapToItem(null, width / 2, 0); Theme.menu(p.x - 100, p.y - 60, [{ label: "删除这个桌面", icon: "edit-delete", act: "rmdesk", payload: modelData.id, danger: true }]) }
-                    Glass { anchors.fill: parent; radius: 24; elevation: 0.6
-                            tint: parent.modelData.current ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.55) : Theme.glassTint }
-                    Text { id: dl; anchors.centerIn: parent; text: parent.modelData.name
-                           color: Theme.text; font.family: Theme.font; font.pixelSize: 15; font.weight: parent.modelData.current ? Font.DemiBold : Font.Normal }
-                }
-            }
-            Pressable {
-                width: 48; height: 48; radius: 24
-                tip: "新建桌面"
-                onClicked: Desk.addDesktop()
-                Glass { anchors.fill: parent; radius: 24; elevation: 0.6 }
-                Text { anchors.centerIn: parent; text: "+"; color: Theme.text; font.pixelSize: 24 }
-            }
         }
 
         // ---------- 一键分屏布局：把开着的窗口铺成 2 / 3 / 4 / 6 格 ----------
         Row {
             objectName: "layouts"
-            anchors { left: parent.left; leftMargin: 56; top: parent.top; topMargin: 72 }
+            // 放在底部居中：顶部左边是标题，放那里会压住标题
+            anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 36 }
             spacing: 10
-            visible: KWin.windows.length > 1 && root.splitFirst === ""
+            visible: WM.windows.length > 1 && root.splitFirst === ""
             Repeater {
                 model: [["2", "二分"], ["3", "主次"], ["3c", "三列"], ["4", "四宫"], ["6", "六宫"]]
                 delegate: Pressable {
                     required property var modelData
                     width: 84; height: 56; radius: 20
                     tip: "把最近的窗口铺成「" + modelData[1] + "」"
-                    onClicked: { KWin.layout(modelData[0]); root.close(); root.done() }
+                    onClicked: { WM.layout(modelData[0]); root.close(); root.done() }
                     Glass { anchors.fill: parent; radius: 20; elevation: 0.4 }
                     Row {
                         anchors.centerIn: parent; spacing: 7
@@ -217,18 +192,18 @@ Item {
         Pressable {
             objectName: "clearAll"
             anchors { right: parent.right; rightMargin: 56; top: parent.top; topMargin: 72 }
-            visible: KWin.windows.length > 0 && root.splitFirst === ""
+            visible: WM.windows.length > 0 && root.splitFirst === ""
             width: clr.implicitWidth + 56; height: 56; radius: 28
             onClicked: {
                 if (!root.confirmClear) { root.confirmClear = true; confirmTimer.restart(); return }
-                const n = KWin.windows.length
-                for (const w of KWin.windows) KWin.close(w.id)
+                const n = WM.windows.length
+                for (const w of WM.windows) WM.close(w.id)
                 root.toast("已关闭 " + n + " 个窗口"); root.close()
             }
             Timer { id: confirmTimer; interval: 3000; onTriggered: root.confirmClear = false }
             Glass { anchors.fill: parent; radius: 28; tint: root.confirmClear ? Qt.rgba(0.6, 0.1, 0.2, 0.6) : Theme.glassTintStrong; elevation: 1 }
             Text { id: clr; anchors.centerIn: parent
-                   text: root.confirmClear ? "再点一次，关闭全部 " + KWin.windows.length + " 个窗口" : "✕  清除全部"
+                   text: root.confirmClear ? "再点一次，关闭全部 " + WM.windows.length + " 个窗口" : "✕  清除全部"
                    color: root.confirmClear ? "#fecdd3" : Theme.text; font.family: Theme.font; font.pixelSize: 16 }
         }
     }

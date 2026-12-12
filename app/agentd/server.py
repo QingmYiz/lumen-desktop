@@ -4,7 +4,9 @@
 """
 import json
 import os
+import select
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -24,6 +26,29 @@ class Client:
         self.conn = conn
         self.wlock = threading.Lock()
         self.desktop = False
+        self.wants_desktop = False
+
+    def alive(self):
+        """连接是否还活着（对端关闭 / 出错 = 死）。测试用的假连接没有 fileno，算活着。"""
+        try:
+            fd = self.conn.fileno()
+        except (AttributeError, OSError):
+            return True
+        if fd < 0:
+            return False
+        try:
+            pl = select.poll()
+            pl.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+            for _fd, evs in pl.poll(0):
+                if evs & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+                    return False
+                if evs & select.POLLIN:
+                    return self.conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b""
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        return True
 
     def send(self, obj):
         data = (json.dumps(obj, ensure_ascii=False) + "\n").encode()
@@ -40,6 +65,7 @@ class Server:
         self.sock_path = Path(sock_path)
         self.clients = []
         self.clock = threading.Lock()
+        self.slock = threading.RLock()
         self.sessions = {}
         self.desk_wait = {}
         self._load_sessions()
@@ -58,13 +84,16 @@ class Server:
     def new_session(self, title="新对话", origin="chat", cwd=None):
         s = Session(self, title=title, cwd=cwd)
         s.origin = origin
-        self.sessions[s.id] = s
+        with self.slock:
+            self.sessions[s.id] = s
         s.save()
         self.broadcast({"ev": "sessions", "items": self.session_list()})
         return s
 
     def session_list(self):
-        return [s.meta() for s in sorted(self.sessions.values(), key=lambda x: -x.updated)][:200]
+        with self.slock:
+            vals = list(self.sessions.values())
+        return [s.meta() for s in sorted(vals, key=lambda x: -x.updated)][:200]
 
     # ---------- 推送 ----------
     def broadcast(self, obj):
@@ -107,37 +136,78 @@ class Server:
             raise tools.ToolError("Lumen 桌面没有在运行，无法操作窗口")
         rid = uuid.uuid4().hex[:10]
         ev = threading.Event()
-        self.desk_wait[rid] = {"ev": ev, "res": None}
+        with self.slock:
+            self.desk_wait[rid] = {"ev": ev, "res": None}
         c.send({"ev": "desktop_req", "qid": rid, "op": op, "args": args})
         if not ev.wait(timeout):
-            self.desk_wait.pop(rid, None)
+            with self.slock:
+                self.desk_wait.pop(rid, None)
             raise tools.ToolError("桌面没有响应")
-        res = self.desk_wait.pop(rid)["res"]
+        with self.slock:
+            res = self.desk_wait.pop(rid, {}).get("res")
         if isinstance(res, dict) and res.get("error"):
             raise tools.ToolError(res["error"])
         return res
 
     # ---------- 请求处理 ----------
+    def _apply_opts(self, s, req, allow_title=False):
+        with s.lock:
+            if "model" in req and req["model"] is not None:
+                if req["model"] not in llm.MODELS:
+                    raise ValueError(f"不支持的模型：{req['model']}")
+                s.model = req["model"]
+            if "effort" in req and req["effort"] is not None:
+                if req["effort"] not in ("off", "low", "high", "max"):
+                    raise ValueError(f"不支持的思考强度：{req['effort']}")
+                s.effort = req["effort"]
+            if "mode" in req and req["mode"] is not None:
+                if req["mode"] not in policy.MODES:
+                    raise ValueError(f"不支持的权限模式：{req['mode']}")
+                s.mode = req["mode"]
+            if "cwd" in req and req["cwd"] is not None:
+                p = policy.resolve(req["cwd"])
+                if policy.is_secret_path(p) or not p.is_dir():
+                    raise ValueError(f"非法的工作目录：{p}")
+                s.cwd = str(p)
+            if allow_title and "title" in req and req["title"] is not None:
+                s.title = str(req["title"]).strip()[:120] or "新对话"
+
     def handle(self, c, req):
         op = req.get("op")
-        s = self.sessions.get(req.get("sid") or "")
+        with self.slock:
+            s = self.sessions.get(req.get("sid") or "")
         if op == "hello":
-            c.desktop = bool(req.get("desktop"))
+            if bool(req.get("desktop")):
+                c.wants_desktop = True
+                with self.clock:
+                    cur = next((x for x in self.clients if x is not c and x.desktop), None)
+                    if cur is not None and not cur.alive():
+                        cur.desktop = False          # 旧的 Lumen 已经没了，只是这边还没处理到断开
+                        cur = None
+                    if cur is None:
+                        c.desktop = True
             return {"sessions": self.session_list(), "schedules": self.scheduler.list(), "hasKey": bool(llm.api_key()),
                     "models": [{"id": k, **{x: v[x] for x in ("label", "desc")}} for k, v in llm.MODELS.items()],
                     "defaultModel": llm.load_conf()["model"], "tools": [
                         {"name": t["name"], "risk": t["risk"], "desc": t["desc"][:60]} for t in tools.TOOLS.values()]}
         if op == "desktop_resp":
-            w = self.desk_wait.get(req.get("for"))
+            if not c.desktop:
+                return None
+            with self.slock:
+                w = self.desk_wait.get(req.get("for"))
             if w:
                 w["res"] = req.get("res")
                 w["ev"].set()
             return None
         if op == "new":
-            s = self.new_session(cwd=req.get("cwd"))
-            for k in ("model", "effort", "mode"):
-                if req.get(k):
-                    setattr(s, k, req[k])
+            cwd = req.get("cwd")
+            if cwd is not None:
+                p = policy.resolve(cwd)
+                if policy.is_secret_path(p) or not p.is_dir():
+                    raise ValueError(f"非法的工作目录：{p}")
+                cwd = str(p)
+            s = self.new_session(cwd=cwd)
+            self._apply_opts(s, req)
             return {"session": s.full()}
         if op == "open":
             if not s:
@@ -146,9 +216,7 @@ class Server:
         if op == "send":
             if not s:
                 s = self.new_session()
-                for k in ("model", "effort", "mode"):
-                    if req.get(k):
-                        setattr(s, k, req[k])
+                self._apply_opts(s, req)
             ok = s.send(req.get("text", ""), req.get("attachments") or [])
             return {"sid": s.id, "accepted": ok}
         if op == "stop":
@@ -160,16 +228,15 @@ class Server:
         if op == "set":
             if not s:
                 raise KeyError("会话不存在")
-            for k in ("model", "effort", "mode", "cwd", "title"):
-                if k in req:
-                    setattr(s, k, req[k])
+            self._apply_opts(s, req, allow_title=True)
             s.save()
             s.emit("state", {"meta": s.meta()})
             return {"meta": s.meta()}
         if op == "delete":
             if s:
                 s.stop()
-                self.sessions.pop(s.id, None)
+                with self.slock:
+                    self.sessions.pop(s.id, None)
                 try:
                     s.path().unlink()
                 except FileNotFoundError:
@@ -201,6 +268,15 @@ class Server:
         raise ValueError(f"未知操作 {op}")
 
     def serve_client(self, conn):
+        if hasattr(socket, "SO_PEERCRED"):
+            try:
+                _pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if uid != os.getuid():
+                    conn.close()
+                    return
+            except OSError:
+                conn.close()
+                return
         c = Client(conn)
         with self.clock:
             self.clients.append(c)
@@ -211,12 +287,16 @@ class Server:
                 if not data:
                     break
                 buf += data
+                if len(buf) > 8 * 1024 * 1024:
+                    break
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
                     if not line.strip():
                         continue
                     try:
                         req = json.loads(line)
+                        if not isinstance(req, dict):
+                            continue
                     except Exception:
                         continue
                     try:
@@ -233,6 +313,16 @@ class Server:
             with self.clock:
                 if c in self.clients:
                     self.clients.remove(c)
+            if c.desktop:
+                c.desktop = False
+                with self.slock:
+                    for w in self.desk_wait.values():
+                        w["res"] = {"error": "桌面连接已断开"}
+                        w["ev"].set()
+                with self.clock:                     # 交给在排队的桌面客户端（Lumen 重启时新连接先到）
+                    nxt = next((x for x in self.clients if x.wants_desktop and x.alive()), None)
+                    if nxt is not None:
+                        nxt.desktop = True
             conn.close()
 
     def run(self):

@@ -4,6 +4,7 @@ import QtQuick
 // 上：快捷开关 8 格 + 亮度 / 音量滑条 + 正在播放；下：通知列表（右滑清除）
 Item {
     id: root
+    objectName: "control"
     property real progress: 0
     property bool dragging: false
     readonly property bool isOpen: progress > 0.5
@@ -81,15 +82,31 @@ Item {
                            text: t.label; color: t.active ? "#0b0f19" : Theme.text; font.family: Theme.font; font.pixelSize: 13
                            font.weight: t.active ? Font.DemiBold : Font.Normal }
                 }
+                Tile { label: Network.wifiOn ? (Network.ssid || "Wi-Fi") : "Wi-Fi 已关"; icon: "network-wireless"; active: Network.wifiOn; act: "wifi"; tip: "Wi-Fi 列表" }
+                Tile { label: "蓝牙"; icon: "network-bluetooth"; active: Network.btOn; act: "bt"; tip: "蓝牙设备" }
                 Tile { label: "夜间模式"; icon: "redshift-status-on"; active: Desk.nightLight; act: "night" }
                 Tile { label: "勿扰"; icon: "notifications-disabled"; active: Desk.dnd; act: "dnd" }
                 Tile { label: Sys.muted ? "已静音" : "声音"; icon: Sys.muted ? "audio-volume-muted" : "audio-volume-high"; active: Sys.muted; act: "mute" }
-                Tile { label: "剪贴板"; icon: "edit-paste"; act: "clipboard" }
+                Tile { label: "旋转锁定"; icon: "object-rotate-right"; active: Device.rotationLocked; act: "rotlock" }
                 Tile { label: "截图"; icon: "spectacle"; act: "screenshot" }
-                Tile { label: "锁屏"; icon: "system-lock-screen"; act: "lock" }
-                Tile { label: KWin.tablet ? "平板模式" : "桌面模式"; icon: KWin.tablet ? "tablet" : "computer"; active: KWin.tablet; act: "tablet"; tip: KWin.tablet ? "应用全屏、无标题栏，顶部手柄操作窗口" : "普通桌面窗口（带标题栏）" }
+                Tile { label: "息屏"; icon: "system-suspend"; act: "blank" }
+                Tile { label: "开机进入 Lumen"; icon: "system-reboot"; active: Sys.bootIntoLumen; act: "bootlumen"
+                       tip: Sys.bootIntoLumen ? "开机自动进入 Lumen（关掉则进 GNOME）" : "现在开机进 GNOME；打开后开机直接进 Lumen" }
+                Tile { label: WM.tablet ? "平板模式" : "桌面模式"; icon: WM.tablet ? "tablet" : "computer"; active: WM.tablet; act: "tablet"; tip: WM.tablet ? "应用全屏、无标题栏，顶部手柄操作窗口" : "普通桌面窗口（带标题栏）" }
                 Tile { label: Compute.status === "running" ? "关机" : "开卡"; icon: Compute.status === "running" ? "system-shutdown" : "cpu"
                        active: Compute.status === "running"; act: Compute.status === "running" ? "off" : "boot" }
+                // 电源：再点一次才执行
+                Repeater {
+                    model: [["注销", "system-log-out", "logout"], ["重启", "system-reboot", "reboot"], ["关机", "system-shutdown", "poweroff"]]
+                    delegate: Tile {
+                        required property var modelData
+                        property bool armed: false
+                        label: armed ? "确认" + modelData[0] : modelData[0]; icon: modelData[1]; active: armed
+                        act: armed ? modelData[2] : "arm"
+                        Timer { interval: 3000; running: parent.armed; onTriggered: parent.armed = false }
+                        onClicked: if (!armed) Qt.callLater(() => armed = true)
+                    }
+                }
             }
 
             Slider { width: col.width; label: "亮度"; icon: "brightness-high"; value: Desk.brightness; visible: Desk.brightness >= 0
@@ -130,7 +147,7 @@ Item {
             Text {
                 width: col.width
                 text: "电量 " + Sys.battery + "%" + (Sys.charging ? " 充电中" : "") + "  ·  CPU " + (Desk.stats.cpu || 0) + "%  ·  内存 "
-                      + (Desk.stats.memUsed || 0) + "/" + (Desk.stats.memTotal || 0) + " GB  ·  网络由安卓管理"
+                      + (Desk.stats.memUsed || 0) + "/" + (Desk.stats.memTotal || 0) + " GB"
                 color: Theme.textFaint; font.family: Theme.font; font.pixelSize: 12
             }
 

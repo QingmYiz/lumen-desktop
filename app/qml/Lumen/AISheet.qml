@@ -128,7 +128,7 @@ Item {
                                    text: modelData.split("\n")[0]; color: Theme.textFaint; font.family: Theme.mono; font.pixelSize: 12 }
                             Chip { label: "云端运行"; tone: Qt.rgba(0.2, 0.83, 0.6, 0.20)
                                    onClicked: { Compute.runJob(modelData); root.toast("已交给云端执行") } }
-                            Chip { label: "本机终端"; onClicked: Sys.run("konsole --hold -e bash -c " + JSON.stringify(modelData)) }
+                            Chip { label: "本机终端"; onClicked: Apps.openTerminal(modelData) }
                             Chip { label: "复制"; onClicked: root.copy(modelData) }
                         }
                     }

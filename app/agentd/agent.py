@@ -1,6 +1,7 @@
 """Agent 会话：多轮“思考 → 调工具 → 看结果”循环、审批、持久化、上下文压缩。"""
 import json
 import os
+import platform
 import threading
 import time
 import uuid
@@ -13,7 +14,8 @@ SESS_DIR = DATA / "sessions"
 MAX_STEPS = 60
 CTX_SOFT = 600_000          # 估算字符数超过它就压缩早期轮次
 
-SYSTEM = """你是 Lumen 助手，运行在用户的 Linux 平板桌面（Debian 13 + KDE Plasma 6，aarch64，触屏 + 键鼠）里的智能体。
+SYSTEM = """你是 Lumen 助手，运行在用户的 Linux 平板（{os}，{arch}，Lumen 桌面：自研 Wayland 合成器，触屏 + 键鼠）里的智能体。
+终端是 Ptyxis，文件管理器是 Nautilus（“文件”），设置用 GNOME 的；没有 KDE / Plasma。
 你能真正动手：读写文件、运行命令、上网查资料、操作窗口和应用、管理定时任务、调度云端 GPU。
 
 工作方式：
@@ -32,6 +34,16 @@ SYSTEM = """你是 Lumen 助手，运行在用户的 Linux 平板桌面（Debian
 当前时间：{now}
 当前目录：{cwd}
 {memory}"""
+
+
+def _os_name():
+    try:
+        for line in open("/etc/os-release", encoding="utf-8"):
+            if line.startswith("PRETTY_NAME="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return "Linux"
 
 
 def _now():
@@ -91,13 +103,14 @@ class Session:
         return SESS_DIR / f"{self.id}.json"
 
     def save(self):
-        SESS_DIR.mkdir(parents=True, exist_ok=True)
-        d = {k: getattr(self, k) for k in ("id", "title", "cwd", "model", "effort", "mode", "messages", "timeline",
-                                          "todos", "cost", "tokens", "created", "updated", "origin")}
-        d["always"] = sorted(self.always)
-        tmp = self.path().with_suffix(".tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False))
-        os.replace(tmp, self.path())
+        with self.lock:
+            SESS_DIR.mkdir(parents=True, exist_ok=True)
+            d = {k: getattr(self, k) for k in ("id", "title", "cwd", "model", "effort", "mode", "messages", "timeline",
+                                              "todos", "cost", "tokens", "created", "updated", "origin")}
+            d["always"] = sorted(self.always)
+            tmp = self.path().with_suffix(f".{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(d, ensure_ascii=False))
+            os.replace(tmp, self.path())
 
     @classmethod
     def load(cls, server, path):
@@ -115,64 +128,77 @@ class Session:
         return s
 
     def meta(self):
-        return {"id": self.id, "title": self.title, "updated": self.updated, "state": self.state, "status": self.status,
-                "cost": round(self.cost, 4), "origin": self.origin, "model": self.model, "mode": self.mode,
-                "effort": self.effort, "tokens": self.tokens, "cwd": self.cwd}
+        with self.lock:
+            return {"id": self.id, "title": self.title, "updated": self.updated, "state": self.state, "status": self.status,
+                    "cost": round(self.cost, 4), "origin": self.origin, "model": self.model, "mode": self.mode,
+                    "effort": self.effort, "tokens": self.tokens, "cwd": self.cwd}
 
     def full(self):
-        return dict(self.meta(), timeline=self.timeline, todos=self.todos)
+        with self.lock:
+            return dict(self.meta(), timeline=list(self.timeline), todos=list(self.todos))
 
     # ---------- 事件 ----------
     def emit(self, ev, data=None):
         self.server.broadcast({"ev": ev, "sid": self.id, **(data or {})})
 
     def _add(self, item):
-        item.setdefault("id", uuid.uuid4().hex[:8])
-        item.setdefault("t", time.time())
-        self.timeline.append(item)
+        with self.lock:
+            item.setdefault("id", uuid.uuid4().hex[:8])
+            item.setdefault("t", time.time())
+            self.timeline.append(item)
         self.emit("item", {"item": item})
         return item
 
     def _patch(self, item, **kw):
-        item.update(kw)
+        with self.lock:
+            item.update(kw)
         self.emit("patch", {"id": item["id"], "data": kw})
 
     def _state(self, state, status=""):
-        self.state, self.status = state, status
-        self.updated = time.time()
-        self.emit("state", {"meta": self.meta()})
+        with self.lock:
+            self.state, self.status = state, status
+            self.updated = time.time()
+            meta = self.meta()
+        self.emit("state", {"meta": meta})
 
     # ---------- 运行 ----------
     def send(self, text, attachments=()):
-        if self.state in ("running", "waiting"):
-            return False
-        text = text.strip()
-        if attachments:
-            text += "\n\n附带的文件：" + "、".join(attachments)
-        if not self.messages:
-            self.title = text.splitlines()[0][:28] or "新对话"
-        self.messages.append({"role": "user", "content": text})
+        with self.lock:
+            if self.state in ("running", "waiting"):
+                return False
+            text = text.strip()
+            if attachments:
+                text += "\n\n附带的文件：" + "、".join(attachments)
+            if not self.messages:
+                self.title = text.splitlines()[0][:28] or "新对话"
+            self.messages.append({"role": "user", "content": text})
+            self.state, self.status = "running", "思考中…"
+            self.updated = time.time()
+            self.cancel.clear()
         self._add({"kind": "user", "text": text})
-        self.cancel.clear()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
         return True
 
     def stop(self):
         self.cancel.set()
-        for p in list(self.pending.values()):
+        with self.lock:
+            pending = list(self.pending.values())
+        for p in pending:
             p["answer"] = "deny"
             p["event"].set()
 
     def answer(self, call_id, decision):
-        p = self.pending.get(call_id)
+        with self.lock:
+            p = self.pending.get(call_id)
         if p:
             p["answer"] = decision
             p["event"].set()
 
     def _system(self):
         mem = tools.MEMORY.read_text().strip() if tools.MEMORY.exists() else ""
-        sys = SYSTEM.format(now=_now(), cwd=self.cwd, memory=f"\n关于用户的长期记忆：\n{mem}" if mem else "")
+        sys = SYSTEM.format(os=_os_name(), arch=platform.machine(), now=_now(), cwd=self.cwd,
+                            memory=f"\n关于用户的长期记忆：\n{mem}" if mem else "")
         if self.unattended:
             sys += "\n\n这是一次无人值守的定时任务运行：用户不在场。完成后用 notify 简短汇报结果；遇到需要用户决定的事就停下并在汇报里说明。"
         return {"role": "system", "content": sys}
@@ -215,20 +241,33 @@ class Session:
                         self.emit("delta", {"id": answer["id"], "field": "text", "text": data})
 
                 conf = llm.load_conf()
-                msg, usage = llm.stream_chat([self._system()] + self.messages, tools.schemas(), self.model,
-                                             self.effort, on_ev, self.cancel.is_set, base=conf["base"])
-                if think is not None:
-                    if think["text"]:
-                        self._patch(think, live=False, secs=round(time.time() - think["t"], 1))
-                    else:
-                        self.timeline.remove(think)
-                        self.emit("remove", {"id": think["id"]})
-                if answer is not None:
-                    self._patch(answer, live=False)
+                with self.lock:
+                    req_msgs = []
+                    for m in self.messages:
+                        if self.effort != "off" and m.get("role") == "assistant" and "reasoning_content" not in m:
+                            req_msgs.append({**m, "reasoning_content": ""})
+                        else:
+                            req_msgs.append(m)
+                try:
+                    msg, usage = llm.stream_chat([self._system()] + req_msgs, tools.schemas(), self.model,
+                                                 self.effort, on_ev, self.cancel.is_set, base=conf["base"])
+                finally:
+                    if think is not None:
+                        if think["text"]:
+                            self._patch(think, live=False, secs=round(time.time() - think["t"], 1))
+                        else:
+                            with self.lock:
+                                if think in self.timeline:
+                                    self.timeline.remove(think)
+                            self.emit("remove", {"id": think["id"]})
+                    if answer is not None:
+                        self._patch(answer, live=False)
                 if usage:
-                    self.cost += llm.cost_of(self.model, usage)
-                    self.tokens = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
-                self.messages.append(msg)
+                    with self.lock:
+                        self.cost += llm.cost_of(self.model, usage)
+                        self.tokens = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
+                with self.lock:
+                    self.messages.append(msg)
                 calls = msg.get("tool_calls") or []
                 if not calls:
                     break
@@ -285,10 +324,25 @@ class Session:
             self._patch(card, state="error", output=f"没有这个工具：{name}")
             return {"role": "tool", "tool_call_id": c["id"], "content": f"没有这个工具：{name}"}
 
-        # 拦截（任何模式都不放行）
+        # 拦截（任何模式都不放行，先于审批和预览执行）
         block = None
         if name in ("bash", "cloud_exec", "cloud_run"):
             block = policy.check_command(args.get("command", ""))
+        elif name in ("write_file", "edit_file") and args.get("path"):
+            if policy.is_secret_path(args["path"], self.cwd):
+                block = f"{policy.resolve(args['path'], self.cwd)} 是密钥 / 凭据文件，不允许访问"
+        elif name == "cloud_push":
+            for p in args.get("paths") or []:
+                if policy.is_secret_path(p, self.cwd):
+                    block = f"{policy.resolve(p, self.cwd)} 是密钥 / 凭据文件，不允许上传"
+                    break
+        elif name == "cloud_pull":
+            dst = args.get("local_dir") or "~/下载"
+            if policy.is_secret_path(dst, self.cwd):
+                block = f"{policy.resolve(dst, self.cwd)} 是密钥 / 凭据目录，不允许写入"
+        elif name == "open_url" and args.get("target") and not str(args["target"]).startswith(("http://", "https://")):
+            if policy.is_secret_path(args["target"], self.cwd):
+                block = f"{policy.resolve(args['target'], self.cwd)} 是密钥 / 凭据文件，不允许打开"
         if block:
             self._patch(card, state="blocked", output=f"已拦截：{block}")
             return {"role": "tool", "tool_call_id": c["id"], "content": f"已被安全策略拦截：{block}。不要换个写法绕过，改为告诉用户。"}
@@ -300,18 +354,21 @@ class Session:
                         "content": "这是无人值守运行，此操作未被授权。不要重试，在汇报里说明需要用户手动处理。"}
             preview = self._preview(name, args)
             ev = threading.Event()
-            self.pending[c["id"]] = {"event": ev, "answer": None}
+            with self.lock:
+                self.pending[c["id"]] = {"event": ev, "answer": None}
             self._patch(card, state="waiting", preview=preview)
             self._state("waiting", "等你批准")
             self.server.notify_approval(self, name, card["summary"])
             ev.wait()
-            ans = self.pending.pop(c["id"])["answer"]
+            with self.lock:
+                ans = self.pending.pop(c["id"], {}).get("answer")
             if self.cancel.is_set() or ans == "deny":
                 self._patch(card, state="denied", output="你拒绝了这个操作")
                 self._state("running", "")
                 return {"role": "tool", "tool_call_id": c["id"], "content": "用户拒绝了这个操作。问问用户想怎么做，或换个方案。"}
             if ans == "always":
-                self.always.add(name)
+                with self.lock:
+                    self.always.add(name)
             self._patch(card, state="running")
             self._state("running", "")
 
@@ -327,7 +384,7 @@ class Session:
         out = tools.clip(out)
         upd = {"state": st, "output": out[-12000:], "secs": round(time.time() - t0, 1)}
         if extra.get("diff"):
-            upd["diff"] = extra["diff"][:20000]
+            upd["diff"] = policy.redact(extra["diff"])[:20000]
         self._patch(card, **upd)
         self.cur_tool = None
         return {"role": "tool", "tool_call_id": c["id"], "content": out}
@@ -337,17 +394,21 @@ class Session:
         try:
             if name == "edit_file":
                 p = policy.resolve(a["path"], self.cwd)
+                if policy.is_secret_path(p, self.cwd):
+                    return "（密钥 / 凭据文件，禁止预览）"
                 old = p.read_text(errors="replace")
                 new = old.replace(a["old_string"], a["new_string"], 1)
-                return tools._diff(old, new, p.name)[:20000]
+                return policy.redact(tools._diff(old, new, p.name))[:20000]
             if name == "write_file":
                 p = policy.resolve(a["path"], self.cwd)
+                if policy.is_secret_path(p, self.cwd):
+                    return "（密钥 / 凭据文件，禁止预览）"
                 old = p.read_text(errors="replace") if p.exists() else ""
-                return tools._diff(old, a["content"], p.name)[:20000]
+                return policy.redact(tools._diff(old, a["content"], p.name))[:20000]
         except Exception:
             pass
         if name == "cloud_run":
-            return f"将按需开机（{ {'gpu': '有卡', 'cpu': '无卡', 'dl': '无卡下载'}.get(a.get('mode'), a.get('mode')) }），执行完自动关机，按时长计费：\n{a.get('command', '')}"
+            return policy.redact(f"将按需开机（{ {'gpu': '有卡', 'cpu': '无卡', 'dl': '无卡下载'}.get(a.get('mode'), a.get('mode')) }），执行完自动关机，按时长计费：\n{a.get('command', '')}")
         if name in ("bash", "cloud_exec"):
-            return a.get("command", "")
+            return policy.redact(a.get("command", ""))
         return policy.redact(json.dumps(a, ensure_ascii=False, indent=1))[:4000]

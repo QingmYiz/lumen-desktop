@@ -21,6 +21,11 @@ Item {
     function refreshPredict() { apps = Apps.predicted(16) }
     property alias list: grid
     property var apps: Apps.predicted(16)
+    onVisibleChanged: if (visible) refreshPredict()
+    Connections {
+        target: Apps
+        function onChanged() { root.refreshPredict() }
+    }
 
     property date now: new Date()
     Timer { interval: 15000; running: true; repeat: true; onTriggered: { root.now = new Date() } }
@@ -149,7 +154,7 @@ Item {
             title: "设备"
             width: widgets.half; height: widgets.unit
             tip: "系统监视器"
-            onClicked: root.launch("org.kde.plasma-systemmonitor")
+            onClicked: Apps.launchFirst(["net.nokyan.Resources", "org.gnome.SystemMonitor", "gnome-system-monitor", "org.kde.plasma-systemmonitor", "htop"])
             Row {
                 anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 14 }
                 spacing: 12
@@ -170,7 +175,7 @@ Item {
             readonly property bool nogpu: Compute.mode === "non_gpu"
             title: "云端算力"
             tip: "展开算力面板"
-            onClicked: root.openIsland()
+            onClicked: Compute.needLogin ? root.cloud("autodl-login", "") : root.openIsland()
             Sparkline {
                 anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: 2 }
                 height: 70; values: Compute.history; color: cloud.nogpu ? "#60a5fa" : "#34d399"; visible: cloud.on; opacity: 0.6
@@ -178,10 +183,11 @@ Item {
             Column {
                 x: 20; y: 44; width: parent.width - 150
                 spacing: 4
-                Text { text: cloud.on ? (cloud.nogpu ? "无卡模式" : (Compute.gpu || "GPU")) : (Compute.gpu || "云端") ; elide: Text.ElideRight; width: parent.width
+                Text { text: Compute.needLogin ? "未登录 AutoDL" : cloud.on ? (cloud.nogpu ? "无卡模式" : (Compute.gpu || "GPU")) : (Compute.gpu || "云端") ; elide: Text.ElideRight; width: parent.width
                        color: Theme.text; font.family: Theme.font; font.pixelSize: 26; font.weight: Font.Medium }
                 Text { width: parent.width; elide: Text.ElideRight
-                       text: cloud.on ? "已花 ¥" + Compute.cost.toFixed(3) + (Compute.idleLeft >= 0 ? " · " + Compute.idleLeft + " 秒后关" : "")
+                       text: Compute.needLogin ? "登录后才能开卡、看实例和计费"
+                                      : cloud.on ? "已花 ¥" + Compute.cost.toFixed(3) + (Compute.idleLeft >= 0 ? " · " + Compute.idleLeft + " 秒后关" : "")
                                       : "已关机 · 不计费"
                        color: cloud.on ? "#86efac" : Theme.textDim; font.family: Theme.font; font.pixelSize: 14 }
                 Text { width: parent.width; elide: Text.ElideRight
@@ -192,13 +198,15 @@ Item {
             Pressable {
                 anchors { right: parent.right; rightMargin: 22; verticalCenter: parent.verticalCenter; verticalCenterOffset: 8 }
                 width: 92; height: 92; radius: 46
-                tip: cloud.on ? "关机" : "开卡（首选没货自动换下一台）"
-                onClicked: if (Compute.busy === "") root.cloud(cloud.on ? "off" : "boot", cloud.on ? "" : "gpu")
+                tip: Compute.needLogin ? "登录 AutoDL" : cloud.on ? "关机" : "开卡（首选没货自动换下一台）"
+                onClicked: if (Compute.needLogin) root.cloud("autodl-login", ""); else if (Compute.busy === "") root.cloud(cloud.on ? "off" : "boot", cloud.on ? "" : "gpu")
+                Text { visible: Compute.needLogin && Compute.busy === ""; anchors.centerIn: parent; text: "登录"; color: "#0b0f19"
+                       font.family: Theme.font; font.pixelSize: 20; font.weight: Font.DemiBold; z: 2 }
                 Rectangle { anchors.fill: parent; radius: 46
                             color: cloud.on ? Qt.rgba(0.98, 0.44, 0.52, 0.85) : Qt.rgba(1, 1, 1, 0.92) }
                 Text { visible: Compute.busy !== ""; anchors.centerIn: parent; text: "…"; color: cloud.on ? "white" : "#0b0f19"; font.pixelSize: 34 }
                 Canvas {
-                    visible: Compute.busy === ""
+                    visible: Compute.busy === "" && !Compute.needLogin
                     anchors.centerIn: parent; width: 40; height: 40
                     property bool on: cloud.on
                     onOnChanged: requestPaint()
@@ -211,7 +219,7 @@ Item {
                 }
             }
             Pressable {
-                visible: !cloud.on
+                visible: !cloud.on && !Compute.needLogin
                 anchors { right: parent.right; rightMargin: 124; bottom: parent.bottom; bottomMargin: 16 }
                 width: 76; height: 30; radius: 15
                 tip: "无卡模式：下载、传文件，¥0.1/时"
@@ -246,7 +254,7 @@ Item {
             Pressable {
                 anchors { right: parent.right; rightMargin: 12; top: parent.top; topMargin: 10 }
                 width: 80; height: 28; radius: 14
-                onClicked: root.launch("org.kde.dolphin")
+                onClicked: Apps.openFiles("")
                 Text { anchors.centerIn: parent; text: "全部 ›"; color: Theme.textDim; font.family: Theme.font; font.pixelSize: 12 }
             }
             Column {
@@ -278,8 +286,8 @@ Item {
                 anchors { left: parent.left; leftMargin: 18; bottom: parent.bottom; bottomMargin: 14 }
                 spacing: 10
                 Repeater {
-                    model: [["截图", "screenshot", "camera-photo"], ["剪贴板", "clipboard", "edit-paste"], ["终端", "terminal", "utilities-terminal"],
-                            ["新桌面", "newdesk", "list-add"], ["设置", "settings", "preferences-system"]]
+                    model: [["截图", "screenshot", "camera-photo"], ["文件", "files", "system-file-manager"], ["终端", "terminal", "utilities-terminal"],
+                            ["通知", "notes", "preferences-desktop-notification"], ["控制", "control", "preferences-system"]]
                     delegate: Pressable {
                         required property var modelData
                         width: qa.implicitWidth + 50; height: 36; radius: 18
@@ -305,12 +313,13 @@ Item {
     GridView {
         id: grid
         objectName: "homeGrid"
-        anchors { left: parent.left; leftMargin: root.m - 8; right: parent.right; rightMargin: root.m - 8; top: appsHdr.bottom; topMargin: 10; bottom: parent.bottom }
+        anchors { left: parent.left; leftMargin: root.m - 8; right: parent.right; rightMargin: root.m - 8; top: appsHdr.bottom; topMargin: 10 }
         readonly property int cols: Math.max(6, Math.floor(width / 150))
+        readonly property int rows: Math.max(1, Math.floor((root.height - y) / cellHeight))
+        height: rows * cellHeight
         cellWidth: width / cols; cellHeight: 128
-        interactive: contentHeight > height
-        clip: true
-        model: root.apps
+        interactive: false
+        model: root.apps.slice(0, cols * rows)
         keyNavigationEnabled: true
         currentIndex: -1
         Keys.onReturnPressed: if (currentIndex >= 0) root.launch(root.apps[currentIndex].id)

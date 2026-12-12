@@ -16,7 +16,7 @@ Item {
     function close() { progress = 0 }
 
     property date now: new Date()
-    Timer { interval: 10000; running: root.visible; repeat: true; triggeredOnStart: true; onTriggered: root.now = new Date() }
+    Timer { interval: 10000; running: root.progress > 0.005; repeat: true; triggeredOnStart: true; onTriggered: root.now = new Date() }
 
     Rectangle {
         anchors.fill: parent; color: Theme.scrim; opacity: root.progress * 0.8

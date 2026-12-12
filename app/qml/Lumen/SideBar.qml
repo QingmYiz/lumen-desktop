@@ -1,17 +1,12 @@
 import QtQuick
-import QtQuick.Window
 
-// 侧滑应用栏：贴在屏幕右边缘的一条细把手（KWin 桥接脚本负责摆位置）
+// 侧滑应用栏：贴在屏幕右边缘的一条细把手（有应用在前台时才出现）
 // 从右边往左滑 / 点一下 / 鼠标悬停 → 展开常用应用竖栏
 // 点应用 = 和当前前台窗口一起分屏打开（已经分屏就再加一格，最多六格）
-Window {
+Item {
     id: win
-    title: "LumenSidebar"
-    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
-    color: "transparent"
-    transientParent: null
-    property bool mainActive: false
-    visible: !demo && !mainActive          // 平板模式、桌面模式都有
+    visible: !demo && WM.covered          // 平板模式、桌面模式都有
+    anchors { right: parent.right; verticalCenter: parent.verticalCenter }
     property bool open: false
     readonly property var apps: (Apps.hasPins ? Apps.pinned : Apps.predicted(8)).slice(0, 8)
     width: open ? 112 : 26
@@ -67,7 +62,7 @@ Window {
                     Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                     AppIcon { anchors.centerIn: parent; size: 56; plate: true; name: parent.modelData.icon }
                     MouseArea { id: am; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: { win.open = false; KWin.launchSplit(parent.modelData.id) } }
+                                onClicked: { win.open = false; WM.launchSplit(parent.modelData.id) } }
                 }
             }
             Rectangle {      // 收起

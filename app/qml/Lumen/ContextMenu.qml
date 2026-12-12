@@ -16,9 +16,10 @@ Item {
         function onMenuRequested(x, y, items) { root.open(x, y, items) }
     }
     function open(x, y, list) {
-        items = list; sel = -1
+        items = list || []; sel = -1
+        const estH = items.length * 40 + 12
         menu.x = Math.max(8, Math.min(width - menu.width - 8, x))
-        menu.y = Math.max(8, Math.min(height - menu.height - 8, y))
+        menu.y = Math.max(8, Math.min(height - estH - 8, y))
         progress = 1
         root.forceActiveFocus()
     }
@@ -26,8 +27,8 @@ Item {
     function fire(i) { const it = items[i]; close(); if (it) root.triggered(it) }
 
     Keys.onEscapePressed: close()
-    Keys.onDownPressed: sel = (sel + 1) % items.length
-    Keys.onUpPressed: sel = (sel - 1 + items.length) % items.length
+    Keys.onDownPressed: if (items.length > 0) sel = (sel + 1) % items.length
+    Keys.onUpPressed: if (items.length > 0) sel = (sel - 1 + items.length) % items.length
     Keys.onReturnPressed: if (sel >= 0) fire(sel)
 
     // 点菜单外任意处关闭，且这一下不穿透到下面

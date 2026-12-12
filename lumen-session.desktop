@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Lumen
+Comment=Lumen 独立桌面
+Exec=@HOME@/.local/bin/lumen-session
+DesktopNames=Lumen

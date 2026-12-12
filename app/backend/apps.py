@@ -1,9 +1,12 @@
 """应用索引：读取 XDG .desktop 文件，提供搜索、启动、使用习惯学习。"""
 import configparser
+import gettext
 import json
 import os
 import re
 import shlex
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -21,7 +24,31 @@ APP_DIRS = [
     Path("/var/lib/flatpak/exports/share/applications"),
     Path.home() / ".local/share/flatpak/exports/share/applications",
 ]
-LANGS = ["zh_CN", "zh"]
+def _langs():
+    """按系统语言取本地化名字：zh_CN.UTF-8 → ["zh_CN", "zh"]。"""
+    out = []
+    for v in (os.environ.get("LANGUAGE", "").split(":") + [os.environ.get("LC_ALL", ""), os.environ.get("LC_MESSAGES", ""),
+                                                           os.environ.get("LANG", ""), "zh_CN"]):
+        v = v.split(".")[0].split("@")[0]
+        if v and v not in ("C", "POSIX"):
+            for x in (v, v.split("_")[0]):
+                if x not in out:
+                    out.append(x)
+    return out
+
+
+LANGS = _langs()
+_GETTEXT = {}
+
+
+def _gettext(domain, text):
+    """GNOME / Ubuntu 应用把翻译放在 .mo 里（X-GNOME-Gettext-Domain），.desktop 里只有英文。"""
+    if not domain or not text:
+        return text
+    t = _GETTEXT.get(domain)
+    if t is None:
+        t = _GETTEXT[domain] = gettext.translation(domain, languages=LANGS, fallback=True)
+    return t.gettext(text)
 
 
 def _localized(sec, key):
@@ -29,7 +56,29 @@ def _localized(sec, key):
         v = sec.get(f"{key}[{lang}]")
         if v:
             return v
-    return sec.get(key, "")
+    v = sec.get(key, "")
+    domain = sec.get("X-GNOME-Gettext-Domain") or sec.get("X-Ubuntu-Gettext-Domain") or sec.get("X-Debian-Gettext-Domain")
+    return _gettext(domain, v) if v else v
+
+
+# 默认应用：优先用户在 GNOME 里设的，其次常见的 GNOME 应用；Plasma 已经去掉，KDE 应用只做最后的备选
+TERMINALS = [("ptyxis", ["ptyxis", "--new-window", "--"], ["ptyxis", "--new-window"]),
+             ("gnome-terminal", ["gnome-terminal", "--"], ["gnome-terminal"]),
+             ("kgx", ["kgx", "--"], ["kgx"]),
+             ("konsole", ["konsole", "-e"], ["konsole"]),
+             ("xterm", ["xterm", "-e"], ["xterm"])]
+MONITORS = ["net.nokyan.Resources.desktop", "org.gnome.SystemMonitor.desktop", "gnome-system-monitor.desktop",
+            "org.kde.plasma-systemmonitor.desktop", "htop.desktop"]
+
+
+def terminal_argv(argv=None, hold=False):
+    """在终端里运行命令。hold：命令结束后不关窗口，等用户看完按回车。"""
+    if argv and hold:
+        argv = ["bash", "-c", shlex.join(argv) + '; echo; read -rsn1 -p "（按任意键关闭）"']
+    for exe, run, bare in TERMINALS:
+        if shutil.which(exe):
+            return run + list(argv) if argv else list(bare)
+    return []
 
 
 def _clean_exec(cmd: str) -> list[str]:
@@ -80,7 +129,7 @@ class AppIndex(QObject):
                 app = self._parse(f)
                 if app:
                     apps.append(app)
-        apps.sort(key=lambda a: a["name"].lower())
+        apps.sort(key=lambda a: (a["py"] + a["name"]).lower())     # 中文按拼音首字母和英文混排
         self._apps = apps
         self.changed.emit()
 
@@ -92,9 +141,11 @@ class AppIndex(QObject):
             sec = cp["Desktop Entry"]
         except Exception:
             return None
+        if f.name == "lumen.desktop":          # Lumen 自己：在 Lumen 里再开一个没有意义
+            return None
         if sec.get("Type") != "Application" or sec.get("NoDisplay") == "true" or sec.get("Hidden") == "true":
             return None
-        desk = os.environ.get("XDG_CURRENT_DESKTOP", "KDE").split(":")
+        desk = os.environ.get("XDG_CURRENT_DESKTOP", "Lumen").split(":")
         only = sec.get("OnlyShowIn", "")
         if only and not any(x in only.split(";") for x in desk):
             return None
@@ -212,7 +263,7 @@ class AppIndex(QObject):
         picks = [a for a in ranked if self.habit_score(a["id"]) > 0][:n]
         # 冷启动：没有使用记录时，给常用工具
         if len(picks) < n:
-            prefer = ["konsole", "dolphin", "systemsettings", "chrome", "firefox", "kate", "claude", "spectacle"]
+            prefer = ["firefox", "chrome", "claude", "nautilus", "ptyxis", "text-editor", "calculator", "resources", "loupe"]
             for p in prefer:
                 for a in self._apps:
                     if p in a["id"].lower() and a not in picks:
@@ -222,7 +273,8 @@ class AppIndex(QObject):
                     break
         if len(picks) < n:  # 还不够就按名字补齐，首页格子不留空
             picks += [a for a in sorted(self._apps, key=lambda a: a["name"].lower()) if a not in picks
-                      and not any(k in a["id"].lower() for k in ("debug", "migrator", "idle-", "drkonqi", "fcitx", "kbd-layout", "keyboard"))][:n - len(picks)]
+                      and not any(k in a["id"].lower() for k in ("debug", "migrator", "idle-", "drkonqi", "fcitx", "kbd-layout", "keyboard",
+                                                                     "nm-connection", "deja-dup", "gdebi", "language-selector", "software-properties", "im-config"))][:n - len(picks)]
         return [self._public(a) for a in picks[:n]]
 
     def search(self, q: str, limit=8):
@@ -253,7 +305,40 @@ class AppIndex(QObject):
         return [(sc, self._public(a)) for sc, a in out[:limit]]
 
     def by_id(self, app_id):
+        if app_id and not app_id.endswith(".desktop"):
+            app_id += ".desktop"
         return next((a for a in self._apps if a["id"] == app_id), None)
+
+    @Slot("QVariantList", result=bool)
+    def launchFirst(self, ids):
+        """按顺序启动第一个装了的应用（系统监视器、文件管理器这类可能有好几种的）。"""
+        return any(self.by_id(i) and self.launch(i) for i in ids)
+
+    @Slot(str)
+    def openTerminal(self, cmd):
+        """打开终端；cmd 非空时在里面运行它，运行完不关窗口。"""
+        argv = terminal_argv(["bash", "-lc", cmd] if cmd else None, hold=bool(cmd))
+        if argv:
+            QProcess.startDetached(argv[0], argv[1:], str(Path.home()))
+
+    @Slot(str)
+    def openFiles(self, path):
+        """用默认文件管理器打开文件夹（默认是主目录）。"""
+        QProcess.startDetached("xdg-open", [path or str(Path.home())])
+
+    @Slot(str)
+    def showInFolder(self, path):
+        """在文件管理器里打开所在文件夹并选中它（异步不阻塞 UI 线程）。"""
+        uri = Path(path).resolve().as_uri()
+        p = QProcess(self)
+        def done(code, _status):
+            p.deleteLater()
+            if code != 0:
+                QProcess.startDetached("xdg-open", [str(Path(path).parent)])
+        p.finished.connect(done)
+        p.start("gdbus", ["call", "--session", "--dest", "org.freedesktop.FileManager1",
+                          "--object-path", "/org/freedesktop/FileManager1",
+                          "--method", "org.freedesktop.FileManager1.ShowItems", f"['{uri}']", ""])
 
     def _public(self, a):
         return {k: a[k] for k in ("id", "name", "generic", "comment", "icon", "categories")}
@@ -276,15 +361,64 @@ class AppIndex(QObject):
         a = self.by_id(app_id)
         if not a:
             return False
-        argv = _clean_exec(a["exec"])
+        argv = wayland_args(_clean_exec(a["exec"]))
         if a["terminal"]:
-            argv = ["konsole", "-e"] + argv
+            argv = terminal_argv(argv)
         if not argv:
             return False
         ok = QProcess.startDetached(argv[0], argv[1:], str(Path.home()))[0]
         if ok:
             self._record(app_id)
         return ok
+
+
+def _chromium_exe(argv0):
+    """Electron / Chromium 系的程序（Claude、VS Code、Chrome、Antigravity…）：返回真正的可执行文件，不是就返回 None。
+    会跟进外壳脚本（如 exec /usr/bin/xxx --ozone-platform=x11 "$@"）。"""
+    import re
+    import shutil
+    exe = shutil.which(argv0)
+    for _ in range(3):
+        if not exe:
+            return None
+        real = Path(exe).resolve()
+        d = real.parent
+        if any((d / f).exists() for f in ("resources.pak", "chrome_100_percent.pak", "resources/app.asar", "v8_context_snapshot.bin")):
+            return str(real)
+        try:
+            head = real.read_bytes()[:4096]
+        except OSError:
+            return None
+        if not head.startswith(b"#!"):
+            return None
+        m = re.search(rb"exec\s+(/[^\s\"']+)", head)
+        exe = m.group(1).decode() if m else None
+    return None
+
+
+def is_chromium_like(argv0):
+    return _chromium_exe(argv0) is not None
+
+
+def wayland_args(argv):
+    """Lumen 没有 X 服务器：Electron / Chromium 要走 Wayland，否则直接退出（Missing X server）或白屏。
+    处理 “env A=B 程序 …” 形式的 Exec、外壳脚本里写死的 --ozone-platform=x11。"""
+    argv = list(argv)
+    i = 0
+    if argv and Path(argv[0]).name == "env":            # env VAR=… 程序 …
+        i = 1
+        while i < len(argv) and ("=" in argv[i] and not argv[i].startswith("-") or argv[i].startswith("-")):
+            i += 1
+    if i >= len(argv):
+        return argv
+    real = _chromium_exe(argv[i])
+    if not real:
+        return argv
+    rest = [a for a in argv[i + 1:] if not a.startswith("--ozone-platform") and not a.startswith("--ozone-platform-hint")]
+    # 登录凭据用 GNOME 钥匙环加解密（和在 GNOME 里一样）；否则在 Lumen 里读不出来，每次进来都要重新登录
+    store = [] if any(a.startswith("--password-store") for a in rest) else ["--password-store=gnome-libsecret"]
+    return argv[:i] + [real, "--ozone-platform=wayland", "--enable-features=WaylandWindowDecorations",
+                       "--enable-wayland-ime", "--wayland-text-input-version=3"] + store + rest
 
 
 _COLOR_CACHE = {}

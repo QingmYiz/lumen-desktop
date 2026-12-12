@@ -3,8 +3,8 @@ Description=Lumen 助手后台（智能体会话 + 定时任务）
 After=default.target
 
 [Service]
-WorkingDirectory=%h/.local/share/lumen/app
-ExecStart=%h/.local/share/lumen/venv/bin/python -m agentd.server
+WorkingDirectory=%h/.local/share/lumen/engine
+ExecStart=/usr/bin/python3 -m agentd.server
 Restart=on-failure
 RestartSec=3
 # 代理（mihomo）给网页抓取 / 搜索用

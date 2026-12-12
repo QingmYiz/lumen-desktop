@@ -9,7 +9,7 @@ import os
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, QUrl, Signal, Slot, Property, QByteArray
+from PySide6.QtCore import QObject, QProcess, QTimer, QUrl, Signal, Slot, Property, QByteArray
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 
 CONF_DIR = Path.home() / ".config/lumen"
@@ -28,7 +28,7 @@ PROVIDERS = {
 }
 
 SYSTEM = ("你是 Lumen 桌面里的助手。回答简洁、直接，用中文，善用 Markdown。"
-          "用户的电脑是 Debian + KDE Plasma 平板（触屏 + 鼠标键盘）；另有一台 AutoDL 云服务器"
+          "用户的电脑是 Ubuntu 平板（Lumen 桌面，触屏 + 鼠标键盘）；另有一台 AutoDL 云服务器"
           "（Ubuntu 22.04，数据盘 /root/autodl-tmp，按需开机，下载类任务用无卡模式）。"
           "需要执行命令时，给出可直接运行的 bash 代码块，并说明它该在本机还是云端运行。")
 
@@ -38,6 +38,7 @@ class AI(QObject):
     token = Signal(str)
     done = Signal()
     keySaved = Signal()
+    keyRequested = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -48,6 +49,8 @@ class AI(QObject):
         self._net = QNetworkAccessManager(self)
         self._reply = None
         self._buf = b""
+        self._flush = QTimer(self, interval=33, singleShot=True)
+        self._flush.timeout.connect(self.changed.emit)
         self._conf = self._load_conf()
         if not self._key():
             self._state = "nokey"
@@ -91,32 +94,43 @@ class AI(QObject):
         p = PROVIDERS[pid]
         self._conf = {"provider": pid, "base": p["base"], "model": p["model"]}
         CONF_DIR.mkdir(parents=True, exist_ok=True)
-        CONF.write_text(json.dumps(self._conf, ensure_ascii=False, indent=1))
+        try:
+            existing = json.loads(CONF.read_text())
+            if not isinstance(existing, dict):
+                existing = {}
+        except Exception:
+            existing = {}
+        existing.update(self._conf)
+        CONF.write_text(json.dumps(existing, ensure_ascii=False, indent=1))
         self.changed.emit()
 
     @Slot()
     def enterKey(self):
-        """弹出系统密码框，用户自己粘贴密钥；Lumen 只把它写进本地 600 文件。"""
-        p = PROVIDERS.get(self._conf["provider"], {})
-        proc = QProcess(self)
+        """让界面弹出输入面板；Lumen 只把密钥写进本地 600 文件。"""
+        self.keyRequested.emit(self._conf["provider"])
 
-        def fin(code, _s):
-            key = bytes(proc.readAllStandardOutput()).decode().strip()
-            proc.deleteLater()
-            if code != 0 or not key:
-                return
-            if not re.fullmatch(r"[A-Za-z0-9._\-]{16,200}", key):
-                self._set("error", "密钥格式不对（应为一串字母数字），没有保存")
-                return
-            CONF_DIR.mkdir(parents=True, exist_ok=True)
-            fd = os.open(KEY, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(key)
-            self._set("idle", f"{p.get('name', '')} 密钥已保存")
-            self.keySaved.emit()
-        proc.finished.connect(fin)
-        proc.start("kdialog", ["--title", "Lumen AI", "--password",
-                               f"粘贴 {p.get('name', '')} 的 API 密钥（在 {p.get('site', '服务商控制台')} 创建）"])
+    @Slot(str)
+    def saveKey(self, key):
+        p = PROVIDERS.get(self._conf["provider"], {})
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z0-9._\-]{16,200}", key):
+            self._set("error", "密钥格式不对（应为一串字母数字），没有保存")
+            return
+        CONF_DIR.mkdir(parents=True, exist_ok=True)
+        fd = os.open(KEY, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(key)
+        self._set("idle", f"{p.get('name', '')} 密钥已保存")
+        self.keySaved.emit()
+
+    @Slot(result="QVariantMap")
+    def keySpec(self):
+        p = PROVIDERS.get(self._conf["provider"], {})
+        return {"kind": "ai", "title": f"设置 {p.get('name', '')} 密钥",
+                "hint": "密钥只保存在本机，文件权限 600，不会上传。",
+                "steps": [f"在 {p.get('site', '服务商控制台')} 创建 API 密钥", "复制后回到这里粘贴"],
+                "url": "https://" + p.get("site", "").split("://")[-1] if p.get("site") else "", "urlLabel": "打开控制台",
+                "pattern": "^[A-Za-z0-9._\\-]{16,200}$", "patternError": "密钥应是一串 16 位以上的字母数字，请检查是否复制完整"}
 
     # ---------- 对话 ----------
     @Property(str, notify=changed)
@@ -125,13 +139,24 @@ class AI(QObject):
     @Property(str, notify=changed)
     def status(self): return self._status
 
+    @staticmethod
+    def _extract_blocks(text):
+        return [b.strip() for b in re.findall(r"```(?:bash|sh|shell)?\n(.*?)```", text, re.S)]
+
     @Property("QVariantList", notify=changed)
     def messages(self):
-        out = [dict(m) for m in self._messages if m["role"] != "system"]
+        out = []
+        for m in self._messages:
+            if m["role"] == "system":
+                continue
+            item = dict(m)
+            if "blocks" not in item:
+                item["blocks"] = self._extract_blocks(item["content"])
+                m["blocks"] = item["blocks"]
+            out.append(item)
         if self._state in ("thinking", "answering"):
-            out.append({"role": "assistant", "content": self._answer, "live": True})
-        for m in out:
-            m["blocks"] = [b.strip() for b in re.findall(r"```(?:bash|sh|shell)?\n(.*?)```", m["content"], re.S)]
+            out.append({"role": "assistant", "content": self._answer, "live": True,
+                        "blocks": self._extract_blocks(self._answer)})
         return out
 
     def _set(self, state, status=""):
@@ -169,7 +194,8 @@ class AI(QObject):
         req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
         req.setRawHeader(b"Authorization", ("Bearer " + key).encode())
         req.setTransferTimeout(120000)
-        body = {"model": self._conf["model"], "stream": True, "messages": self._messages, "temperature": 0.7}
+        body = {"model": self._conf["model"], "stream": True,
+                "messages": [{"role": m["role"], "content": m["content"]} for m in self._messages], "temperature": 0.7}
         self._buf = b""
         self._reply = self._net.post(req, QByteArray(json.dumps(body).encode()))
         self._reply.readyRead.connect(self._on_data)
@@ -191,7 +217,8 @@ class AI(QObject):
                     self._set("answering", "")
                 self._answer += delta
                 self.token.emit(delta)
-                self.changed.emit()
+                if not self._flush.isActive():
+                    self._flush.start()
 
     def _on_finished(self):
         r, self._reply = self._reply, None
@@ -199,7 +226,9 @@ class AI(QObject):
         tail = bytes(r.readAll()).decode(errors="replace")
         r.deleteLater()
         if err == QNetworkReply.NoError or self._answer:
-            self._messages.append({"role": "assistant", "content": self._answer})
+            self._flush.stop()
+            self._messages.append({"role": "assistant", "content": self._answer,
+                                   "blocks": self._extract_blocks(self._answer)})
             self._answer = ""
             self._set("idle")
             self.done.emit()

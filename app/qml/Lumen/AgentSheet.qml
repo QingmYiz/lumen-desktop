@@ -51,14 +51,14 @@ Item {
     function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") }
     function diffHtml(d) {
         const lines = d.split("\n").slice(0, 400)
-        return "<pre style='margin:0'>" + lines.map(l => {
-            const e = esc(l) || " "
-            if (l.startsWith("+++") || l.startsWith("---")) return "<span style='color:#8b93a7'>" + e + "</span>"
-            if (l.startsWith("@@")) return "<span style='color:#93c5fd'>" + e + "</span>"
-            if (l.startsWith("+")) return "<span style='color:#86efac;background:rgba(34,197,94,0.14)'>" + e + "</span>"
-            if (l.startsWith("-")) return "<span style='color:#fca5a5;background:rgba(239,68,68,0.14)'>" + e + "</span>"
-            return "<span style='color:#cbd5e1'>" + e + "</span>"
-        }).join("\n") + "</pre>"
+        return lines.map(l => {
+            const e = esc(l) || "&nbsp;"
+            if (l.startsWith("+++") || l.startsWith("---")) return "<div style='margin:0;white-space:pre-wrap;color:#8b93a7'>" + e + "</div>"
+            if (l.startsWith("@@")) return "<div style='margin:0;white-space:pre-wrap;color:#93c5fd'>" + e + "</div>"
+            if (l.startsWith("+")) return "<div style='margin:0;white-space:pre-wrap;color:#86efac;background-color:#153628'>" + e + "</div>"
+            if (l.startsWith("-")) return "<div style='margin:0;white-space:pre-wrap;color:#fca5a5;background-color:#3a1920'>" + e + "</div>"
+            return "<div style='margin:0;white-space:pre-wrap;color:#cbd5e1'>" + e + "</div>"
+        }).join("")
     }
 
     // ---------- 背景 ----------
@@ -374,7 +374,7 @@ Item {
                                 readOnly: true; selectByMouse: true; wrapMode: Text.Wrap
                                 color: Qt.rgba(1, 1, 1, 0.93); selectionColor: Theme.accent
                                 font.family: Theme.font; font.pixelSize: 15
-                                onLinkActivated: (l) => Qt.openUrlExternally(l)
+                                onLinkActivated: (l) => { if (/^https?:\/\//i.test(l)) Qt.openUrlExternally(l) }
                                 leftPadding: 4; rightPadding: 4
                             }
                         }
@@ -558,7 +558,7 @@ Item {
                             model: [["utilities-terminal", "整理下载文件夹", "把 ~/下载 里的文件按类型归到子文件夹，先给我看计划"],
                                     ["appointment-new", "每天早上的简报", "每天早上 8 点检查磁盘、内存和云实例状态，用通知告诉我"],
                                     ["cloud-upload", "云端 GPU 跑任务", "看看云实例的状态，告诉我现在开机跑一个 GPU 任务大概要做哪些准备"],
-                                    ["search", "查资料并总结", "搜一下 KDE Plasma 6 最新版本有哪些触屏相关的改进，整理成要点"]]
+                                    ["search", "查资料并总结", "搜一下 GNOME 最新版本有哪些触屏和平板相关的改进，整理成要点"]]
                             delegate: Pressable {
                                 id: sug
                                 required property var modelData
@@ -654,10 +654,11 @@ Item {
             Flickable {
                 id: schedEditor
                 visible: root.tab === "sched"
-                anchors { top: top.bottom; bottom: parent.bottom; left: parent.left; right: parent.right }
-                contentHeight: form.height + 60
+                anchors { top: top.bottom; bottom: schedFooter.top; left: parent.left; right: parent.right }
+                contentHeight: form.height + 40
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
+                QC.ScrollBar.vertical: QC.ScrollBar { policy: QC.ScrollBar.AsNeeded }
                 property var task: null
                 property var hist: []
                 property string kind: "agent"
@@ -761,7 +762,7 @@ Item {
                         visible: schedEditor.kind === "agent"
                         width: parent.width; spacing: 8
                         Repeater {
-                            model: Agent.tools.filter(t => t.risk !== "read")
+                            model: Agent.tools.filter(t => t.risk !== "read" && t.risk !== "cost")
                             delegate: Chip {
                                 required property var modelData
                                 label: root.tm(modelData.name)[1] + (modelData.risk === "cost" ? " · 计费" : "")
@@ -773,32 +774,6 @@ Item {
                     }
                     Row { spacing: 8
                         Chip { label: schedEditor.notify ? "✓ 完成后通知我" : "完成后通知我"; on: schedEditor.notify; onClicked: schedEditor.notify = !schedEditor.notify } }
-
-                    Row {
-                        spacing: 10
-                        Pressable {
-                            objectName: "schedSave"
-                            width: 140; height: 48
-                            enabled: nameIn.text.trim() !== "" && promptIn.text.trim() !== "" && schedEditor.rule !== ""
-                            opacity: enabled ? 1 : 0.4
-                            onClicked: {
-                                const t = { name: nameIn.text.trim(), prompt: promptIn.text.trim(), kind: schedEditor.kind, schedule: schedEditor.rule,
-                                            tools: schedEditor.kind === "agent" ? schedEditor.toolsOn : [], notify: schedEditor.notify }
-                                if (schedEditor.task) t.id = schedEditor.task.id
-                                Agent.saveSchedule(t)
-                                root.toast(schedEditor.task ? "已保存" : "已创建定时任务")
-                            }
-                            Rectangle { anchors.fill: parent; radius: 24; color: Theme.accent }
-                            Text { anchors.centerIn: parent; text: schedEditor.task ? "保存修改" : "创建"; color: "#0b0f19"; font.family: Theme.font; font.pixelSize: 15; font.weight: Font.DemiBold }
-                        }
-                        Pressable {
-                            visible: !!schedEditor.task
-                            width: 100; height: 48
-                            onClicked: { Agent.deleteSchedule(schedEditor.task.id); schedEditor.edit(null) }
-                            Rectangle { anchors.fill: parent; radius: 24; color: Qt.rgba(0.99, 0.4, 0.45, 0.14); border.color: Qt.rgba(0.99, 0.4, 0.45, 0.4) }
-                            Text { anchors.centerIn: parent; text: "删除"; color: root.bad; font.family: Theme.font; font.pixelSize: 15 }
-                        }
-                    }
 
                     // 运行记录
                     Label { visible: schedEditor.hist.length > 0; text: "最近运行" }
@@ -819,6 +794,42 @@ Item {
                                 Text { width: parent.width; elide: Text.ElideRight; text: (hr.modelData.summary || "").replace(/\n/g, " ")
                                        color: Theme.text; font.family: Theme.font; font.pixelSize: 13 } }
                         }
+                    }
+                }
+            }
+
+            // 固定在底部的操作栏：无论屏幕多高，“创建 / 保存”按钮始终可见可点
+            Item {
+                id: schedFooter
+                visible: root.tab === "sched"
+                anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+                height: 76
+                Rectangle { anchors { top: parent.top; left: parent.left; right: parent.right } height: 1; color: Theme.glassStrokeLo }
+                Row {
+                    x: (parent.width - Math.min(760, parent.width - 64)) / 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 10
+                    Pressable {
+                        objectName: "schedSave"
+                        width: 140; height: 48
+                        enabled: nameIn.text.trim() !== "" && promptIn.text.trim() !== "" && schedEditor.rule !== ""
+                        opacity: enabled ? 1 : 0.4
+                        onClicked: {
+                            const t = { name: nameIn.text.trim(), prompt: promptIn.text.trim(), kind: schedEditor.kind, schedule: schedEditor.rule,
+                                        tools: schedEditor.kind === "agent" ? schedEditor.toolsOn : [], notify: schedEditor.notify }
+                            if (schedEditor.task) t.id = schedEditor.task.id
+                            Agent.saveSchedule(t)
+                            root.toast(schedEditor.task ? "已保存" : "已创建定时任务")
+                        }
+                        Rectangle { anchors.fill: parent; radius: 24; color: Theme.accent }
+                        Text { anchors.centerIn: parent; text: schedEditor.task ? "保存修改" : "创建"; color: "#0b0f19"; font.family: Theme.font; font.pixelSize: 15; font.weight: Font.DemiBold }
+                    }
+                    Pressable {
+                        visible: !!schedEditor.task
+                        width: 100; height: 48
+                        onClicked: { Agent.deleteSchedule(schedEditor.task.id); schedEditor.edit(null) }
+                        Rectangle { anchors.fill: parent; radius: 24; color: Qt.rgba(0.99, 0.4, 0.45, 0.14); border.color: Qt.rgba(0.99, 0.4, 0.45, 0.4) }
+                        Text { anchors.centerIn: parent; text: "删除"; color: root.bad; font.family: Theme.font; font.pixelSize: 15 }
                     }
                 }
             }

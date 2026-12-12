@@ -6,6 +6,7 @@ Item {
     objectName: "island"
     property bool expanded: false
     signal toast(string msg)
+    signal loginRequested()
 
     readonly property string st: Compute.status
     readonly property bool on: st === "running"
@@ -32,6 +33,7 @@ Item {
         : st === "running" ? (nogpu ? "无卡" : Compute.gpu) + " · ¥" + Compute.cost.toFixed(3)
               + (Compute.idleLeft >= 0 ? " · " + Compute.idleLeft + " 秒后关机" : Compute.guardState === "hold" ? " · 已暂停看门狗" : "")
         : st === "shutdown" ? (Compute.gpu || "云端") + " · 已关机"
+        : Compute.needLogin ? "登录 AutoDL · 点此登录"
         : st === "unknown" ? "云端 · 未连接" : "云端 · " + st
 
     Glass {
@@ -39,6 +41,7 @@ Item {
         radius: root.expanded ? Theme.r3 : height / 2
         tint: Qt.rgba(0.02, 0.03, 0.06, root.expanded ? 0.78 : 0.55)
         elevation: root.expanded ? 2 : 0.5
+        shadow: root.expanded || !WM.covered        // 应用在前台时不往应用画面上投影
         Behavior on radius { NumberAnimation { duration: Theme.med; easing.type: Easing.OutCubic } }
     }
 
@@ -79,7 +82,7 @@ Item {
         anchors.fill: parent
         visible: !root.expanded
         ripple: false
-        onClicked: { root.expanded = true; Compute.refresh() }
+        onClicked: { if (Compute.needLogin) root.loginRequested(); else { root.expanded = true; Compute.refresh() } }
     }
 
     // ---------- 展开态 ----------

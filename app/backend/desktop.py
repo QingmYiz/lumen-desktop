@@ -1,6 +1,6 @@
-"""桌面能力：亮度、夜间模式、勿扰、剪贴板、媒体控制、虚拟桌面、系统监视、最近文件、文件搜索。
+"""桌面能力：亮度、夜间模式、勿扰、媒体控制、系统监视、最近文件、文件搜索。
 
-全部走本机现成接口：sysfs、KWin / Klipper / MPRIS 的 D-Bus、/proc。
+全部走本机现成接口：sysfs、logind / MPRIS 的 D-Bus、/proc。
 """
 import json
 import os
@@ -13,32 +13,10 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal, Slot, Property
-from PySide6.QtDBus import QDBusConnection, QDBusInterface
 
-BACKLIGHT = next(iter(sorted(Path("/sys/class/backlight").glob("*"))), None)
+from backend.device import BACKLIGHT, set_backlight_async
+
 HOME = Path.home()
-
-# Plasma 的 PowerDevil：优先用它调亮度，避免直接写 sysfs 时的权限问题
-KDE_POWER = "org.kde.Solid.PowerManagement"
-KDE_BRIGHTNESS = "/org/kde/Solid/PowerManagement/Actions/BrightnessControl"
-KDE_BRIGHTNESS_IFACE = "org.kde.Solid.PowerManagement.Actions.BrightnessControl"
-
-# 疑似密钥 / 令牌：在剪贴板界面里只显示打码，不显示原文，也不会被送给 AI
-_SECRET = [
-    re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),     # JWT
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"\b(sk|pk|rk|ghp|gho|xox[abp]|AKIA)[-_]?[A-Za-z0-9]{16,}"),
-    re.compile(r"(?i)(password|passwd|token|secret|api[_-]?key)\s*[:=]\s*\S{6,}"),
-]
-
-
-def looks_secret(s):
-    t = s.strip()
-    if any(p.search(t) for p in _SECRET):
-        return True
-    # 一整段 32 位以上、无空格、字母数字混合的串
-    return bool(re.fullmatch(r"[A-Za-z0-9+/=_.\-]{32,}", t)) and bool(re.search(r"\d", t)) and bool(re.search(r"[A-Za-z]", t))
-
 
 def _busctl_get(dest, path, iface, prop):
     try:
@@ -53,19 +31,15 @@ class Desktop(QObject):
     changed = Signal()
     statsChanged = Signal()
     mediaChanged = Signal()
-    clipChanged = Signal()
     filesFound = Signal(str, "QVariantList")     # 查询词, 结果
     message = Signal(str)
 
     def __init__(self):
         super().__init__()
-        self._bus = QDBusConnection.sessionBus()
         self._dnd = False
         self._night = False
         self._bright = self._read_bright()
-        self._desktops, self._curDesk = [], ""
         self._media = {}
-        self._clip = []
         self._cpu_prev = None
         self._cpu_hist, self._mem_hist = [], []
         self._stats = {}
@@ -98,17 +72,6 @@ class Desktop(QObject):
     @Property(float, notify=changed)
     def brightness(self): return self._bright
 
-    def _set_brightness_kde(self, raw):
-        """Plasma 下走 PowerDevil；返回 False 表示服务不可用，由调用方回退 sysfs。"""
-        try:
-            r = subprocess.run(
-                ["busctl", "--user", "call", KDE_POWER, KDE_BRIGHTNESS,
-                 KDE_BRIGHTNESS_IFACE, "setBrightness", "i", str(raw)],
-                capture_output=True, text=True, timeout=2)
-            return r.returncode == 0
-        except Exception:
-            return False
-
     @Slot(float)
     def setBrightness(self, v):
         if not BACKLIGHT:
@@ -117,11 +80,8 @@ class Desktop(QObject):
         try:
             mx = int((BACKLIGHT / "max_brightness").read_text())
             raw = max(1, int(v ** 2.2 * mx))
-            if self._set_brightness_kde(raw):
-                self._bright = v
-                self.changed.emit()
-                return
-            (BACKLIGHT / "brightness").write_text(str(raw))
+            if not set_backlight_async(raw):
+                (BACKLIGHT / "brightness").write_text(str(raw))
             self._bright = v
             self.changed.emit()
         except Exception as e:
@@ -133,13 +93,7 @@ class Desktop(QObject):
 
     @Slot()
     def toggleNight(self):
-        on = not self._night
-        subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "NightColor", "--key", "Active", "true" if on else "false"])
-        if on:   # 常亮模式（不依赖定位/时间表），色温 4200K
-            subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "NightColor", "--key", "Mode", "Constant"])
-            subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "NightColor", "--key", "NightTemperature", "4200"])
-        QDBusInterface("org.kde.KWin", "/KWin", "org.kde.KWin", self._bus).call("reconfigure")
-        self._night = on
+        self._night = not self._night          # 合成器自己叠一层暖色
         self.changed.emit()
 
     @Property(bool, notify=changed)
@@ -150,44 +104,14 @@ class Desktop(QObject):
         self._dnd = not self._dnd
         self.changed.emit()
 
-    # ================= 虚拟桌面 =================
-    @Property("QVariantList", notify=changed)
-    def desktops(self):
-        return [{"id": d[1], "name": d[2], "index": d[0], "current": d[1] == self._curDesk} for d in self._desktops]
-
-    @Slot(str)
-    def switchDesktop(self, did):
-        subprocess.Popen(["busctl", "--user", "set-property", "org.kde.KWin", "/VirtualDesktopManager",
-                          "org.kde.KWin.VirtualDesktopManager", "current", "s", did])
-        self._curDesk = did
-        self.changed.emit()
-
-    @Slot()
-    def addDesktop(self):
-        n = len(self._desktops)
-        QDBusInterface("org.kde.KWin", "/VirtualDesktopManager", "org.kde.KWin.VirtualDesktopManager",
-                       self._bus).call("createDesktop", n, f"桌面 {n + 1}")
-        QTimer.singleShot(300, self._read_desktops)
-
-    @Slot(str)
-    def removeDesktop(self, did):
-        if len(self._desktops) <= 1:
-            return
-        QDBusInterface("org.kde.KWin", "/VirtualDesktopManager", "org.kde.KWin.VirtualDesktopManager",
-                       self._bus).call("removeDesktop", did)
-        QTimer.singleShot(300, self._read_desktops)
-
-    def _read_desktops(self):
-        d = _busctl_get("org.kde.KWin", "/VirtualDesktopManager", "org.kde.KWin.VirtualDesktopManager", "desktops")
-        c = _busctl_get("org.kde.KWin", "/VirtualDesktopManager", "org.kde.KWin.VirtualDesktopManager", "current")
-        if d is not None and (d != self._desktops or c != self._curDesk):
-            self._desktops, self._curDesk = d, c or ""
-            self.changed.emit()
-
     # ================= 媒体（MPRIS）=================
     def _players(self):
-        names = self._bus.interface().registeredServiceNames().value() or []
-        return [n for n in names if n.startswith("org.mpris.MediaPlayer2.")]
+        try:
+            out = subprocess.run(["busctl", "--user", "list", "--acquired", "--no-legend"],
+                                 capture_output=True, text=True, timeout=2).stdout
+            return [line.split()[0] for line in out.splitlines() if line.startswith("org.mpris.MediaPlayer2.")]
+        except Exception:
+            return []
 
     def _read_media(self):
         ps = self._players()
@@ -214,48 +138,11 @@ class Desktop(QObject):
 
     @Slot(str)
     def mediaCmd(self, cmd):          # PlayPause / Next / Previous
-        if not self._media:
+        if not self._media or cmd not in ("PlayPause", "Play", "Pause", "Next", "Previous", "Stop"):
             return
-        QDBusInterface(self._media["player"], "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", self._bus).call(cmd)
-        QTimer.singleShot(400, self._read_media)
-
-    # ================= 剪贴板（Klipper）=================
-    def _klipper(self):
-        return QDBusInterface("org.kde.klipper", "/klipper", "org.kde.klipper.klipper", self._bus)
-
-    @Slot()
-    def refreshClip(self):
-        r = self._klipper().call("getClipboardHistoryMenu")
-        items = r.arguments()[0] if r.arguments() else []
-        out = []
-        for i, s in enumerate(list(items)[:30]):
-            sec = looks_secret(s)
-            one = " ".join(s.split())
-            out.append({"index": i, "secret": sec,
-                        "text": "•••••• 疑似密钥 / 令牌（已隐藏，可照常复制）" if sec else one[:240],
-                        "kind": "link" if re.match(r"https?://", s.strip()) and not sec else
-                                "cmd" if re.match(r"^(sudo |ssh |cd |ls |git |pip |python|bash |autodl )", s.strip()) and not sec else "text"})
-        if out != self._clip:
-            self._clip = out
-            self.clipChanged.emit()
-
-    @Property("QVariantList", notify=clipChanged)
-    def clipboard(self): return self._clip
-
-    @Slot(int)
-    def copyClip(self, index):
-        k = self._klipper()
-        r = k.call("getClipboardHistoryItem", index)
-        if r.arguments():
-            k.call("setClipboardContents", r.arguments()[0])
-            self.message.emit("已复制")
-            QTimer.singleShot(200, self.refreshClip)
-
-    @Slot()
-    def clearClip(self):
-        self._klipper().call("clearClipboardHistory")
-        self.message.emit("剪贴板历史已清空")
-        QTimer.singleShot(200, self.refreshClip)
+        QProcess.startDetached("busctl", ["--user", "call", self._media["player"],
+                                          "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", cmd])
+        QTimer.singleShot(400, self._tick_slow)
 
     # ================= 系统监视 =================
     def _tick_stats(self):
@@ -307,12 +194,9 @@ class Desktop(QObject):
 
     def _tick_slow_body(self):
         b = self._read_bright()
-        night = subprocess.run(["kreadconfig6", "--file", "kwinrc", "--group", "NightColor", "--key", "Active"],
-                               capture_output=True, text=True).stdout.strip() == "true"
-        if abs(b - self._bright) > 0.01 or night != self._night:
-            self._bright, self._night = b, night
+        if abs(b - self._bright) > 0.01:
+            self._bright = b
             self.changed.emit()
-        self._read_desktops()
         self._read_media()
 
     # ================= 最近文件 / 文件搜索 =================

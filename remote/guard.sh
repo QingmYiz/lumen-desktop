@@ -49,10 +49,14 @@ boot_ts=$(stat -c %Y /proc/1 2>/dev/null || date +%s)
 mode=nogpu; has_gpu && mode=gpu
 log "启动 mode=$mode pid=$$"
 
-last_busy=$(date +%s); had_activity=0; app_zero_since=0; warned=0
+last_busy=$(date +%s); had_activity=0; app_zero_since=0; warned=0; loop_cnt=0
 prev_cpu=$(cpu_usec); prev_net=$(net_bytes); prev_t=$(now_us)
 
 while sleep "$INTERVAL" 9>&-; do   # 子进程不继承锁
+  loop_cnt=$((loop_cnt + 1))
+  if [ $((loop_cnt % 200)) -eq 0 ] && [ -f "$D/guard.log" ]; then
+    tail -n 2000 "$D/guard.log" > "$D/guard.log.tmp" && mv "$D/guard.log.tmp" "$D/guard.log"
+  fi
   t=$(now_us); c=$(cpu_usec); n=$(net_bytes); now=$(date +%s)
   dt=$(( t - prev_t )); [ "$dt" -le 0 ] && dt=1
   cores=$(awk -v a="$c" -v b="$prev_cpu" -v d="$dt" 'BEGIN{printf "%.2f", (a-b)/d}')
@@ -70,15 +74,22 @@ while sleep "$INTERVAL" 9>&-; do   # 子进程不继承锁
   if [ "$mode" = gpu ]; then
     util=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)
     # 常驻服务（如 Lumen AI，带 LUMEN_SERVICE=1 环境变量）占显存不算忙，只看它是否真的在算
-    apps=0
+    apps=0; hidden_apps=0
     for p in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -o '[0-9]*'); do
       if [ -r /proc/$p/environ ]; then
         tr '\0' '\n' < /proc/$p/environ | grep -qx 'LUMEN_SERVICE=1' && continue
-      elif [ -f "$D/ai.pid" ] && kill -0 "$(cat "$D/ai.pid")" 2>/dev/null; then
-        continue    # 容器里看不到宿主 PID 时：AI 服务在跑就不按进程计
+        apps=$((apps + 1))
+      else
+        hidden_apps=$((hidden_apps + 1))
       fi
-      apps=$((apps + 1))
     done
+    # 容器里看不到宿主 PID 时：即使 AI 服务在跑，也只扣除 AI 本身（最多 1 个），避免把用户训练进程也忽略掉
+    if [ "$hidden_apps" -gt 0 ]; then
+      if [ -f "$D/ai.pid" ] && kill -0 "$(cat "$D/ai.pid")" 2>/dev/null; then
+        hidden_apps=$((hidden_apps - 1))
+      fi
+      apps=$((apps + hidden_apps))
+    fi
     util=${util:-0}
     if [ "$util" -gt "$GPU_UTIL_MAX" ]; then busy=1; why="gpu=${util}%"; app_zero_since=0
     elif [ "$apps" -gt 0 ]; then

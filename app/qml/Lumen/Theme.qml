@@ -25,6 +25,8 @@ QtObject {
 
     // 由壁纸层注入：已模糊的壁纸纹理（磨砂玻璃采样它）
     property var frost: null
+    property size stage: Qt.size(1440, 900)     // 舞台逻辑尺寸，由 Shell 注入
+    property real flipY: 1
 
     // 全局提示 / 右键菜单（由 Main 里的 Tooltip、ContextMenu 响应）
     signal tipRequested(string text, var item)

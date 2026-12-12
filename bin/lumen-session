@@ -1,0 +1,80 @@
+#!/bin/bash
+# Lumen 登录会话：在 GDM 右下角齿轮里选“Lumen”进来。合成器直接驱动屏幕（KMS + libinput），退出即回到登录界面。
+#
+# 安全规则（不会再把人锁在外面）：
+#   - Lumen 不会自己把自己设成默认会话。要开机直接进 Lumen，在控制中心里手动打开“开机进入 Lumen”。
+#   - 60 秒内画不出第一帧：结束会话，回到登录界面。
+#   - 打开了“开机进入 Lumen”时，若连续两次启动失败，默认会话自动改回 GNOME（ubuntu）。
+#   - 任何时候按 Ctrl+Alt+Backspace（或 Ctrl+Alt+Delete、Super+Shift+E）立即退回登录界面。
+ROOT=$HOME/.local/share/lumen
+STATE=$HOME/.local/state/lumen
+mkdir -p "$STATE"
+[ -f "$STATE/session.log" ] && mv -f "$STATE/session.log" "$STATE/session.prev.log"
+exec >"$STATE/session.log" 2>&1
+echo "== $(date) Lumen 会话开始"
+
+fallback_session() {
+  for s in ubuntu gnome plasma gnome-wayland; do
+    [ -f "/usr/share/wayland-sessions/$s.desktop" ] || [ -f "/usr/share/xsessions/$s.desktop" ] && { echo "$s"; return; }
+  done
+  for f in /usr/share/wayland-sessions/*.desktop /usr/share/xsessions/*.desktop; do
+    [ -f "$f" ] || continue
+    local name; name=$(basename "$f" .desktop)
+    [ "$name" != lumen ] && { echo "$name"; return; }
+  done
+  echo ubuntu
+}
+
+set_default() {   # 改 GDM 下次自动登录用的会话
+  busctl call org.freedesktop.Accounts "/org/freedesktop/Accounts/User$(id -u)" \
+    org.freedesktop.Accounts.User SetSession s "$1" >/dev/null 2>&1
+}
+
+rm -f "$STATE/alive"
+(
+  for _ in $(seq 60); do [ -e "$STATE/alive" ] && exit 0; sleep 1; done
+  echo "60 秒内合成器没有画出第一帧：结束会话"
+  pkill -TERM -f "$ROOT/engine/lumen.py"; sleep 3; pkill -KILL -f "$ROOT/engine/lumen.py"
+) &
+WD_PID=$!
+trap 'kill "$WD_PID" 2>/dev/null || true' EXIT
+
+# 刚登录时 logind 给显卡设备授权会晚一点：等它最多 10 秒（以前第一次登录会 “card0 权限不够” 直接退出）
+card=""
+for _ in $(seq 1 40); do
+  card=$(ls /dev/dri/card* 2>/dev/null | head -1)
+  [ -n "$card" ] && [ -r "$card" ] && [ -w "$card" ] && break
+  sleep 0.25
+done
+[ -n "$card" ] && [ -r "$card" ] && [ -w "$card" ] || echo "警告：$card 仍然没有读写权限，合成器可能起不来"
+
+# 读不到输入设备就别进：否则是一块摸不动、退不出的屏幕
+readable=0
+for d in /dev/input/event*; do [ -r "$d" ] && readable=1; done
+[ $readable = 1 ] || { echo "读不到 /dev/input：用户需要在 input 组里，且重新登录过"; exit 1; }
+
+export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Lumen
+export QT_QPA_PLATFORM=eglfs QT_QPA_EGLFS_INTEGRATION=eglfs_kms QT_QPA_EGLFS_ALWAYS_SET_MODE=1
+export QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-2}"
+# 输入走系统 Qt 的 libinput（键盘映射、热插拔、触控板手势都靠它）
+unset QT_QPA_EGLFS_NO_LIBINPUT QT_QPA_EVDEV_KEYBOARD_PARAMETERS QT_QPA_EVDEV_MOUSE_PARAMETERS QT_QPA_EVDEV_TOUCHSCREEN_PARAMETERS
+export QT_LOGGING_RULES="${QT_LOGGING_RULES:-qt.qpa.input.devices=true;qt.waylandcompositor.hardwareintegration=true}"
+# 本机覆盖（缩放、键盘布局 XKB_DEFAULT_LAYOUT 等）
+[ -r "$HOME/.config/lumen/session.env" ] && { set -a; . "$HOME/.config/lumen/session.env"; set +a; }
+
+PY=/usr/bin/python3
+# 电源键交给 Lumen（息屏），否则 logind 默认直接关机
+systemd-inhibit --what=handle-power-key --who=Lumen --why="电源键用于息屏" \
+  "$PY" "$ROOT/engine/lumen.py"
+rc=$?
+echo "== $(date) 合成器退出，返回码 $rc"
+if [ $rc -ne 0 ] && [ ! -e "$STATE/alive" ]; then
+  n=$(( $(cat "$STATE/crashes" 2>/dev/null || echo 0) + 1 )); echo $n > "$STATE/crashes"
+  if [ $n -ge 2 ]; then
+    fb=$(fallback_session)
+    set_default "$fb"; echo "连续启动失败：默认会话改回 $fb"
+  fi
+else
+  rm -f "$STATE/crashes"
+fi
+exit "$rc"

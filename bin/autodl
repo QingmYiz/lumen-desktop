@@ -68,23 +68,31 @@ cmd_tunnel() {
 # 两端都有 rsync 才用它（断点续传），否则退回 scp
 has_rsync() { command -v rsync >/dev/null && ssh "$HOST_ALIAS" 'command -v rsync >/dev/null' 2>/dev/null; }
 
+safe_remote() {
+  local p="$1"
+  [[ -n "$p" && "$p" != -* && "$p" != *$'\n'* && "$p" != *$'\r'* ]] || die "非法的远端路径：$p"
+  [[ "$p" != *[\;\&\|\`\$\(\)\<\>]* ]] || die "远端路径包含不安全字符：$p"
+}
+
 cmd_push() {  # autodl push 本地路径... [远端目录:以 : 开头]
   need_conf; [[ $# -ge 1 ]] || die "用法：autodl push 本地路径... [:远端目录]"
   local dst="/root/autodl-tmp/" src=()
   for x in "$@"; do if [[ "$x" == :* ]]; then dst="${x#:}"; else [[ -e "$x" ]] || die "本地没有 $x"; src+=("$x"); fi; done
   [[ ${#src[@]} -gt 0 ]] || die "没有要上传的文件"
-  if has_rsync; then rsync -ah --partial --info=progress2 -e ssh "${src[@]}" "$HOST_ALIAS:$dst"
-  else scp -r "${src[@]}" "$HOST_ALIAS:$dst"; fi
+  safe_remote "$dst"
+  if has_rsync; then rsync -ah -s --partial --info=progress2 -e ssh -- "${src[@]}" "$HOST_ALIAS:$dst"
+  else scp -r -- "${src[@]}" "$HOST_ALIAS:$dst"; fi   # 新版 scp 走 SFTP，不经远端 shell，路径不要转义
   echo "已上传到远端 $dst"
 }
 
 cmd_pull() {  # autodl pull 远端路径 [本地目录]；相对路径相对于 /root/autodl-tmp/
   need_conf; [[ $# -ge 1 ]] || die "用法：autodl pull 远端路径 [本地目录]"
   local src="$1" dst="${2:-.}"
+  safe_remote "$src"
   [[ "$src" == /* ]] || src="/root/autodl-tmp/$src"
   mkdir -p "$dst"
-  if has_rsync; then rsync -ah --partial --info=progress2 -e ssh "$HOST_ALIAS:$src" "$dst/"
-  else scp -r "$HOST_ALIAS:$src" "$dst/"; fi
+  if has_rsync; then rsync -ah -s --partial --info=progress2 -e ssh -- "$HOST_ALIAS:$src" "$dst/"
+  else scp -r -- "$HOST_ALIAS:$src" "$dst/"; fi
   echo "已下载到 $dst"
 }
 
@@ -133,9 +141,23 @@ cmd_token() {
   echo "已保存到 $TOKEN_FILE（仅自己可读）"
 }
 
-cmd_use() { [[ $# == 1 ]] || die "用法：autodl use <实例ID>"; mkdir -p "$(dirname "$ID_FILE")"; echo "$1" > "$ID_FILE"; echo "已切换默认实例：$1（boot/off/run/status 等都作用于它；autodl list 里带 * 的就是）"; }
+cmd_use() {
+  [[ $# == 1 ]] || die "用法：autodl use <实例ID>"
+  [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "非法的实例 ID：$1"
+  mkdir -p "$(dirname "$ID_FILE")"
+  echo "$1" > "$ID_FILE"
+  echo "已切换默认实例：$1（boot/off/run/status 等都作用于它；autodl list 里带 * 的就是）"
+}
 
-cmd_status() { local id; id=$(pro_id); echo "$id: $(pro_status "$id")"; }
+cmd_status() {
+  if [[ -s "$TOKEN_FILE" ]]; then
+    local id; id=$(pro_id); echo "$id: $(pro_status "$id")"
+  elif [[ -s "$WEB_TOKEN_FILE" ]]; then
+    web_list | jq -r '.[0] | if . then "\(.uuid): \(.status)（\(.start_mode // "unknown")，\(.gpu // "无卡")）" else "没有实例" end'
+  else
+    die "还没有凭证。运行 autodl web-token（普通实例）或 autodl token（Pro 实例）"
+  fi
+}
 
 cmd_on() {
   local id st i cmd
@@ -166,10 +188,30 @@ cmd_off() {
       sleep "${AUTODL_POLL:-3}"; st=$(pro_status "$id")
       [[ "$st" == shutdown || "$st" == stopped ]] && break
     done
-    echo "关机指令已发送，当前状态：$st（系统盘仍按天计费）"
+    [[ "$st" == shutdown || "$st" == stopped ]] || die "关机超时，当前状态：$st（仍在计费，请到控制台处理）"
+    echo "已关机，当前状态：$st（系统盘仍按天计费）"
+  elif [[ -s "$WEB_TOKEN_FILE" ]]; then
+    local inst st ssh_cmd i rc=0
+    inst=$(web_list | jq -c '.[0] // empty')
+    [[ -n "$inst" ]] || die "账号下没有可关机的实例"
+    st=$(jq -r '.status // empty' <<<"$inst")
+    if [[ "$st" == shutdown || "$st" == stopped ]]; then
+      echo "实例已处于关机状态"
+      return 0
+    fi
+    ssh_cmd=$(jq -r '.ssh_command // empty' <<<"$inst")
+    [[ -n "$ssh_cmd" ]] && cmd_set "$ssh_cmd" >/dev/null
+    need_conf
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST_ALIAS" /usr/bin/shutdown >/dev/null 2>&1 || rc=$?
+    for i in $(seq 20); do
+      sleep "${AUTODL_POLL:-2}"
+      st=$(web_list | jq -r '.[0].status // empty')
+      [[ "$st" == shutdown || "$st" == stopped || "$st" == stopping ]] && { echo "关机指令已生效，当前状态：$st"; return 0; }
+    done
+    die "关机未确认成功（SSH 返回 $rc，当前状态：${st:-unknown}），请立即到控制台确认避免继续计费"
   else
     need_conf
-    ssh "$HOST_ALIAS" /usr/bin/shutdown || true
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST_ALIAS" /usr/bin/shutdown || die "SSH 关机失败，请到控制台确认状态"
     echo "已发送关机命令。请到控制台确认状态为「已关机」。"
   fi
 }
@@ -335,8 +377,16 @@ guard_start() {
 guard_rule() { echo "有卡空闲 30 秒 / 无卡空闲 10 分钟自动关机（开机后有 2 分钟宽限）"; }
 
 parse_dur() {  # 20m / 1h / 90s / 30 → 秒
-  local d="$1"
-  case "$d" in *h) echo $(( ${d%h} * 3600 ));; *m) echo $(( ${d%m} * 60 ));; *s) echo "${d%s}";; *[!0-9]*|"") die "看不懂时长 $d（例：20m、1h）";; *) echo $(( d * 60 ));; esac
+  local d="$1" n u
+  [[ "$d" =~ ^([0-9]+)([hms]?)$ ]] || die "看不懂时长 $d（例：20m、1h、90s）"
+  n=$(( 10#${BASH_REMATCH[1]} ))
+  u="${BASH_REMATCH[2]}"
+  (( n > 0 )) || die "时长必须大于 0：$d"
+  case "$u" in
+    h) echo $(( n * 3600 ));;
+    m|"") echo $(( n * 60 ));;
+    s) echo "$n";;
+  esac
 }
 
 cmd_hold() {  # autodl hold [时长|off]
@@ -371,12 +421,12 @@ classify() {  # 根据命令猜模式：下载类 → 无卡
 
 cmd_run() {  # autodl run [--gpu|--cpu|--dl] '命令'
   local mode="" want st cur
-  case "${1:-}" in --gpu|--cpu) mode=gpu; shift;; --dl|--nogpu|-n) mode=dl; shift;; -*) die "未知参数 $1";; esac
+  case "${1:-}" in --gpu) mode=gpu; shift;; --cpu|--dl|--nogpu|-n) mode=dl; shift;; -*) die "未知参数 $1";; esac
   [[ $# -ge 1 ]] || die "用法：autodl run [--gpu|--cpu|--dl] '命令'"
   local cmd="$*"; [[ -n "$mode" ]] || mode=$(classify "$cmd")
   want=gpu; [[ "$mode" == dl ]] && want=non_gpu
   ensure_mode "$want"
-  local job; job="/root/autodl-tmp/jobs/$(date +%Y%m%d-%H%M%S)"
+  local job; job="/root/autodl-tmp/jobs/$(date +%Y%m%d-%H%M%S)-$$"
   # 命令和运行脚本经 stdin 传过去，避免多层引号
   ssh -o BatchMode=yes "$HOST_ALIAS" "mkdir -p $job && cat > $job/cmd" <<<"$cmd"
   ssh -o BatchMode=yes "$HOST_ALIAS" "cat > $job/run.sh" <<EOF
@@ -384,21 +434,35 @@ source /etc/network_turbo >/dev/null 2>&1   # AutoDL 学术加速（GitHub / Hug
 export PATH=/root/miniconda3/bin:\$PATH HF_ENDPOINT=\${HF_ENDPOINT:-https://hf-mirror.com}
 cd /root/autodl-tmp
 bash $job/cmd > $job/log 2>&1
-echo "[exit \$?] \$(date '+%F %T')" >> $job/log
-$( [[ "$want" == non_gpu ]] && echo '/usr/bin/shutdown   # 无卡任务跑完立即关机' || echo '# 有卡任务结束后由看门狗在 30 秒空闲后关机' )
+rc=\$?
+echo "[exit \$rc] \$(date '+%F %T')" >> $job/log
+echo "\$rc" > $job/exit
+$( [[ "$want" == non_gpu ]] && echo 'sleep 1; /usr/bin/shutdown   # 无卡任务跑完立即关机' || echo '# 有卡任务结束后由看门狗在 30 秒空闲后关机' )
 EOF
   ssh -o BatchMode=yes "$HOST_ALIAS" "tmux new -d -s job-${job##*/} bash $job/run.sh 2>/dev/null || setsid -f bash $job/run.sh >/dev/null 2>&1 </dev/null"
   echo "任务目录：$job   （Ctrl+C 只停止查看日志，任务继续）"
-  ssh -o BatchMode=yes "$HOST_ALIAS" "tail -n +1 -F $job/log 2>/dev/null" || true
+  local rc=0
+  ssh -o BatchMode=yes "$HOST_ALIAS" "tail -n +1 -F $job/log 2>/dev/null & tp=\$!; while [ ! -f $job/exit ]; do sleep 1; done; sleep 0.3; kill \$tp 2>/dev/null || true; wait \$tp 2>/dev/null || true; exit \$(cat $job/exit 2>/dev/null || echo 0)" || rc=$?
+  return "$rc"
 }
 
 ensure_mode() {  # ensure_mode gpu|non_gpu：模式不对先关机，再按需开机
-  local want="$1" cur st
-  cur=$(web_list | jq -r '.[0] | "\(.status) \(.start_mode)"'); st=${cur% *}; cur=${cur#* }
+  local want="$1" inst cur st ssh_cmd
+  inst=$(web_list | jq -c '.[0] // empty')
+  [[ -n "$inst" ]] || die "账号下没有实例"
+  st=$(jq -r '.status // empty' <<<"$inst")
+  cur=$(jq -r '.start_mode // empty' <<<"$inst")
   if [[ "$st" == running && "$cur" != "$want" ]]; then
     echo "当前是 $( [[ $cur == gpu ]] && echo 有卡 || echo 无卡 ) 模式，需要切换，先关机…"
-    ssh -o BatchMode=yes "$HOST_ALIAS" /usr/bin/shutdown >/dev/null 2>&1 || true
-    local i; for i in $(seq 40); do sleep 3; [[ "$(web_list | jq -r '.[0].status')" == shutdown ]] && break; done
+    ssh_cmd=$(jq -r '.ssh_command // empty' <<<"$inst")
+    [[ -n "$ssh_cmd" ]] && cmd_set "$ssh_cmd" >/dev/null
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST_ALIAS" /usr/bin/shutdown >/dev/null 2>&1 || true
+    local i; for i in $(seq 40); do
+      sleep 3
+      st=$(web_list | jq -r '.[0].status // empty')
+      [[ "$st" == shutdown || "$st" == stopped ]] && break
+    done
+    [[ "$st" == shutdown || "$st" == stopped ]] || die "切换模式时关机超时（当前状态：$st），已中止开机"
   fi
   echo "模式：$( [[ $want == gpu ]] && echo '有卡（¥2.08/时）' || echo '无卡（¥0.1/时）' )"
   if [[ "$want" == gpu ]]; then cmd_boot; else cmd_boot -n; fi
@@ -410,7 +474,7 @@ ai_tunnel() {  # 本机 127.0.0.1:18000 → 远端 vLLM 8000
   mkdir -p "$(dirname "$AI_TUNNEL_PID")"
   if [[ -f "$AI_TUNNEL_PID" ]] && kill -0 "$(cat "$AI_TUNNEL_PID")" 2>/dev/null \
      && curl -sf -m 3 "http://127.0.0.1:$AI_PORT/v1/models" >/dev/null; then return 0; fi
-  [[ -f "$AI_TUNNEL_PID" ]] && kill "$(cat "$AI_TUNNEL_PID")" 2>/dev/null
+  [[ -f "$AI_TUNNEL_PID" ]] && kill "$(cat "$AI_TUNNEL_PID")" 2>/dev/null || true
   setsid ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
     -L "$AI_PORT:127.0.0.1:8000" "$HOST_ALIAS" </dev/null >/dev/null 2>&1 &
   echo $! > "$AI_TUNNEL_PID"
@@ -430,7 +494,8 @@ cmd_ai() {  # autodl ai [up|down|status|ask '问题']
       ai_tunnel || die "隧道建立失败"
       echo "AI 就绪：http://127.0.0.1:$AI_PORT/v1  （模型名 lumen；空闲 30 秒后随实例自动关机）";;
     down)
-      [[ -f "$AI_TUNNEL_PID" ]] && kill "$(cat "$AI_TUNNEL_PID")" 2>/dev/null; rm -f "$AI_TUNNEL_PID"
+      [[ -f "$AI_TUNNEL_PID" ]] && kill "$(cat "$AI_TUNNEL_PID")" 2>/dev/null || true
+      rm -f "$AI_TUNNEL_PID"
       ssh -o BatchMode=yes -o ConnectTimeout=5 "$HOST_ALIAS" 'bash /root/.lumen/ai.sh stop' 2>/dev/null || true;;
     status)
       if curl -sf -m 3 "http://127.0.0.1:$AI_PORT/v1/models" >/dev/null; then echo ready

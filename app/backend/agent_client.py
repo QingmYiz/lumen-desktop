@@ -111,6 +111,7 @@ class Agent(QObject):
         self._has_key = False
         self._cur = None          # 当前会话 meta
         self._todos = []
+        self._draft = {"mode": "ask", "model": "deepseek-flash", "effort": "high"}
         self._timeline = Timeline(self)
         self._pending = {}        # 文字增量先攒着，每 33ms 刷一次（≤30 次/秒）
         self._flush = QTimer(self, interval=33, singleShot=True)
@@ -134,6 +135,8 @@ class Agent(QObject):
     def _on_lost(self):
         was = self._connected
         self._connected = False
+        self._buf = b""
+        self._cb.clear()
         if was:
             self.changed.emit()
         if not self._spawned and not SOCK.exists():
@@ -141,12 +144,16 @@ class Agent(QObject):
         self._retry.start()
 
     def _start_daemon(self):
-        """优先用 systemd 用户服务；没有就直接拉起进程。"""
+        """优先用 systemd 用户服务；没有就直接拉起进程（异步不阻塞 UI 线程）。"""
         self._spawned = True
-        r = subprocess.run(["systemctl", "--user", "start", "lumen-agent.service"], capture_output=True)
-        if r.returncode != 0:
-            py = ROOT.parent / "venv/bin/python"
-            QProcess.startDetached(str(py if py.exists() else "python3"), ["-m", "agentd.server"], str(ROOT))
+        p = QProcess(self)
+        def done(code, _status):
+            p.deleteLater()
+            if code != 0:
+                py = ROOT.parent / "venv/bin/python"
+                QProcess.startDetached(str(py if py.exists() else "python3"), ["-m", "agentd.server"], str(ROOT))
+        p.finished.connect(done)
+        p.start("systemctl", ["--user", "start", "lumen-agent.service"])
 
     def _on_hello(self, r):
         self._sessions = r.get("sessions", [])
@@ -332,8 +339,6 @@ class Agent(QObject):
     @Property(bool, notify=changed)
     def busy(self): return self._g("state") in ("running", "waiting")
 
-    _draft = {"mode": "ask", "model": "deepseek-flash", "effort": "high"}
-
     # ---------- QML 操作 ----------
     @Slot()
     def newSession(self):
@@ -386,7 +391,7 @@ class Agent(QObject):
         if self._cur:
             self._req({"op": "set", "sid": self._cur["id"], key: val},
                       lambda r: (self._cur.update(r["meta"]), self.changed.emit()))
-        Agent._draft = dict(Agent._draft, **{key: val})
+        self._draft[key] = val
         self.changed.emit()
 
     @Slot(str)

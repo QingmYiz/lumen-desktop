@@ -1,6 +1,6 @@
 import QtQuick
 
-// 分屏布局的小示意图（格子比例和 KWin.LAYOUTS 一致）
+// 分屏布局的小示意图（格子比例和 WM.LAYOUTS 一致）
 Item {
     id: g
     property string kind: "2"
